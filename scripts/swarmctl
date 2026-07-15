@@ -4,7 +4,7 @@ set -Eeuo pipefail
 WORKSPACE=/workspace
 SWARM_APP=/opt/swarmui
 COMFY_APP="$WORKSPACE/runpod-slim/ComfyUI"
-COMFY_PY="$COMFY_APP/.venv-cu128/bin/python"
+COMFY_PY="$COMFY_APP/.venv-cu130/bin/python"
 STATE="$WORKSPACE/state"
 REPOSITORY="$WORKSPACE/vault"
 PRIVATE=/root/swarm-private
@@ -74,7 +74,7 @@ prepare_comfy() {
 
     if [[ ! -x "$COMFY_PY" ]]; then
         log "Creating the lightweight ComfyUI environment from image-provided packages."
-        python3.12 -m venv --system-site-packages "$COMFY_APP/.venv-cu128"
+        python3.12 -m venv --system-site-packages "$COMFY_APP/.venv-cu130"
         "$COMFY_PY" -m ensurepip >/dev/null
     fi
 }

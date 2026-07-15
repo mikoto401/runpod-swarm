@@ -2,7 +2,7 @@
 
 FROM mcr.microsoft.com/dotnet/sdk:8.0.423-noble AS dotnet
 
-FROM runpod/comfyui:1.4.4-cuda12.8
+FROM runpod/comfyui:1.4.4-cuda13.0
 
 ARG SWARMUI_COMMIT=3bf165ea69c873227963073dffdb36c095063dc3
 

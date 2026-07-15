@@ -7,7 +7,7 @@ container.
 
 ## Image contents
 
-- Base: `runpod/comfyui:1.4.4-cuda12.8`
+- Base: `runpod/comfyui:1.4.4-cuda13.0`
 - SwarmUI pinned to commit `3bf165ea69c873227963073dffdb36c095063dc3`
 - .NET SDK/runtime 8.0.423
 - Restic and the lifecycle/download commands
