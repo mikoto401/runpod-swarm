@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+download() {
+    local url="$1" target="$2" expected="$3" size="$4"
+    mkdir -p "$(dirname "$target")"
+    if [[ -f "$target" ]] \
+        && printf '%s  %s\n' "$expected" "$target" | sha256sum -c -; then
+        return
+    fi
+    printf 'Downloading %s (%s)...\n' "$(basename "$target")" "$size"
+    wget --continue --progress=bar:force:noscroll -O "$target.part" "$url"
+    printf '%s  %s\n' "$expected" "$target.part" | sha256sum -c -
+    mv "$target.part" "$target"
+}
+
+BASE=/workspace/public/models
+
+download \
+  'https://huggingface.co/OnomaAIResearch/Illustrious-XL-v2.0/resolve/5a4e05f3cd9bd1f4bec5e0689ef97ab4b22d706d/Illustrious-XL-v2.0.safetensors?download=true' \
+  "$BASE/checkpoints/Illustrious-XL-v2.0.safetensors" \
+  'c2a1a3eaa13d4c107dc7e00c3fe830cab427aa026362740ea094745b3422a331' \
+  '6.94 GB'
+
+download \
+  'https://huggingface.co/circlestone-labs/Anima/resolve/457fbf842cb86e96af72c65bdd13e3f1c448de84/split_files/diffusion_models/anima-base-v1.0.safetensors?download=true' \
+  "$BASE/diffusion_models/anima-base-v1.0.safetensors" \
+  'bd43b7cffe1ed1153d9c41e7beb2f18cb1273eafbaa3af3edd6a173dc90a006e' \
+  '4.18 GB'
+
+download \
+  'https://huggingface.co/circlestone-labs/Anima/resolve/e26179e/split_files/text_encoders/qwen_3_06b_base.safetensors?download=true' \
+  "$BASE/text_encoders/qwen_3_06b_base.safetensors" \
+  'cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba' \
+  '1.19 GB'
+
+download \
+  'https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/dfe60a0/split_files/vae/qwen_image_vae.safetensors?download=true' \
+  "$BASE/vae/qwen_image_vae.safetensors" \
+  'a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f' \
+  '254 MB'
+
+printf 'All official model files passed SHA-256 verification.\n'

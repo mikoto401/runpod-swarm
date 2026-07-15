@@ -1,0 +1,17 @@
+swarm_public:
+  base_path: /workspace/public
+  checkpoints: models/checkpoints
+  diffusion_models: models/diffusion_models
+  clip: models/text_encoders
+  text_encoders: models/text_encoders
+  vae: models/vae
+  loras: lora
+
+swarm_private:
+  base_path: /root/swarm-private
+  checkpoints: models/checkpoints
+  diffusion_models: models/diffusion_models
+  clip: models/text_encoders
+  text_encoders: models/text_encoders
+  vae: models/vae
+  loras: lora

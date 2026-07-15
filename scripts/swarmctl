@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+WORKSPACE=/workspace
+SWARM_APP=/opt/swarmui
+COMFY_APP="$WORKSPACE/runpod-slim/ComfyUI"
+COMFY_PY="$COMFY_APP/.venv-cu128/bin/python"
+STATE="$WORKSPACE/state"
+REPOSITORY="$WORKSPACE/vault"
+PRIVATE=/root/swarm-private
+LOG="$STATE/swarmctl.log"
+MODEL_CONFIG=/opt/runpod-swarm/extra_model_paths.yaml
+PROXY_CONFIG=/opt/runpod-swarm/nginx.conf
+
+mkdir -p "$STATE"
+umask 077
+
+log() {
+    printf '%s %s\n' "$(date -Is)" "$*" | tee -a "$LOG"
+}
+
+die() {
+    log "ERROR: $*"
+    exit 1
+}
+
+prompt_password() {
+    local prompt="${1:-Vault password: }"
+    [[ -r /dev/tty ]] || die "This command needs an interactive terminal."
+    IFS= read -r -s -p "$prompt" RESTIC_PASSWORD </dev/tty
+    printf '\n' >/dev/tty
+    [[ -n "$RESTIC_PASSWORD" ]] || die "The password cannot be empty."
+    export RESTIC_PASSWORD
+}
+
+forget_password() {
+    unset RESTIC_PASSWORD || true
+}
+trap forget_password EXIT INT TERM
+
+ensure_repo() {
+    command -v restic >/dev/null || die "Restic is missing from the image."
+    [[ -f "$REPOSITORY/config" ]] \
+        || die "The encrypted vault is not initialized. Run vault-init first."
+}
+
+ensure_private_tree() {
+    mkdir -p \
+        "$PRIVATE/models/checkpoints" \
+        "$PRIVATE/models/diffusion_models" \
+        "$PRIVATE/models/text_encoders" \
+        "$PRIVATE/models/vae" \
+        "$PRIVATE/lora" \
+        "$PRIVATE/input" \
+        "$PRIVATE/output" \
+        "$PRIVATE/temp" \
+        "$PRIVATE/comfy-user" \
+        "$PRIVATE/swarm-data"
+    chmod 700 "$PRIVATE"
+}
+
+prepare_comfy() {
+    mkdir -p "$WORKSPACE/runpod-slim"
+    if [[ ! -d "$COMFY_APP" ]]; then
+        log "Copying the ComfyUI application from the image to the network volume."
+        cp -a /opt/comfyui-baked "$COMFY_APP"
+    fi
+
+    # The official image includes these nodes. This build's policy keeps Manager only.
+    rm -rf \
+        "$COMFY_APP/custom_nodes/ComfyUI-KJNodes" \
+        "$COMFY_APP/custom_nodes/Civicomfy" \
+        "$COMFY_APP/custom_nodes/ComfyUI-RunpodDirect"
+
+    if [[ ! -x "$COMFY_PY" ]]; then
+        log "Creating the lightweight ComfyUI environment from image-provided packages."
+        python3.12 -m venv --system-site-packages "$COMFY_APP/.venv-cu128"
+        "$COMFY_PY" -m ensurepip >/dev/null
+    fi
+}
+
+pid_is_ours() {
+    local service="$1"
+    [[ -s "$STATE/$service.pid" && -s "$STATE/$service.pod" ]] || return 1
+    [[ "$(cat "$STATE/$service.pod")" == "$(hostname)" ]] || return 1
+    kill -0 "$(cat "$STATE/$service.pid")" 2>/dev/null
+}
+
+record_pid() {
+    local service="$1" pid="$2"
+    printf '%s\n' "$pid" >"$STATE/$service.pid"
+    hostname >"$STATE/$service.pod"
+}
+
+stop_service() {
+    local service="$1"
+    if ! pid_is_ours "$service"; then
+        rm -f "$STATE/$service.pid" "$STATE/$service.pod"
+        return
+    fi
+    local pid
+    pid="$(cat "$STATE/$service.pid")"
+    log "Stopping $service PID $pid."
+    kill -TERM "$pid"
+    for _ in $(seq 1 30); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        log "WARNING: $service did not stop within 30 seconds; sending SIGKILL."
+        kill -KILL "$pid"
+    fi
+    rm -f "$STATE/$service.pid" "$STATE/$service.pod"
+}
+
+start_comfy() {
+    prepare_comfy
+    if pid_is_ours comfy; then
+        log "ComfyUI is already running with PID $(cat "$STATE/comfy.pid")."
+        return
+    fi
+    (
+        cd "$COMFY_APP"
+        exec "$COMFY_PY" main.py \
+            --listen 127.0.0.1 \
+            --port 8188 \
+            --extra-model-paths-config "$MODEL_CONFIG" \
+            --input-directory "$PRIVATE/input" \
+            --output-directory "$PRIVATE/output" \
+            --temp-directory "$PRIVATE/temp" \
+            --user-directory "$PRIVATE/comfy-user"
+    ) >>"$STATE/comfy.log" 2>&1 &
+    record_pid comfy "$!"
+
+    for _ in $(seq 1 60); do
+        if curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then
+            log "ComfyUI started privately on 127.0.0.1:8188."
+            return
+        fi
+        pid_is_ours comfy || die "ComfyUI exited during startup. Inspect $STATE/comfy.log."
+        sleep 1
+    done
+    stop_service comfy
+    die "ComfyUI did not become ready within 60 seconds."
+}
+
+start_swarm() {
+    if pid_is_ours swarm; then
+        log "SwarmUI is already running with PID $(cat "$STATE/swarm.pid")."
+        return
+    fi
+    cd "$SWARM_APP"
+    nohup ./launch-linux.sh \
+        --launch_mode none \
+        --host 127.0.0.1 \
+        --port 7802 \
+        --data_dir "$PRIVATE/swarm-data" \
+        >>"$STATE/swarm.log" 2>&1 &
+    record_pid swarm "$!"
+    for _ in $(seq 1 60); do
+        if curl -fsS http://127.0.0.1:7802/ >/dev/null 2>&1; then
+            log "SwarmUI started privately on 127.0.0.1:7802."
+            return
+        fi
+        pid_is_ours swarm || die "SwarmUI exited during startup. Inspect $STATE/swarm.log."
+        sleep 1
+    done
+    stop_service swarm
+    die "SwarmUI did not become ready within 60 seconds."
+}
+
+start_proxy() {
+    if pid_is_ours proxy; then
+        log "Authenticated UI proxy is already running."
+        return
+    fi
+
+    local ui_password password_hash
+    mkdir -p /run/runpod-swarm
+    ui_password="$(openssl rand -hex 16)"
+    password_hash="$(printf '%s' "$ui_password" | openssl passwd -6 -stdin)"
+    printf 'swarm:%s\n' "$password_hash" >/run/runpod-swarm/htpasswd
+    chmod 600 /run/runpod-swarm/htpasswd
+    unset password_hash
+
+    nginx -c "$PROXY_CONFIG" -g 'daemon off;' >>"$STATE/proxy.log" 2>&1 &
+    record_pid proxy "$!"
+    sleep 1
+    pid_is_ours proxy || die "The authenticated UI proxy failed to start."
+
+    printf '\nSwarmUI login\n'
+    printf '  URL:      https://%s-7801.proxy.runpod.net/\n' "${RUNPOD_POD_ID:-POD_ID}"
+    printf '  Username: swarm\n'
+    printf '  Password: %s\n\n' "$ui_password"
+    unset ui_password
+}
+
+start_services() {
+    ensure_private_tree
+    start_comfy
+    start_swarm
+    start_proxy
+    printf 'running\n' >"$STATE/vault.status"
+}
+
+stop_services() {
+    stop_service proxy
+    stop_service swarm
+    stop_service comfy
+}
+
+save_vault() {
+    ensure_repo
+    [[ -d "$PRIVATE" ]] || die "The private workspace is not unlocked."
+    prompt_password
+    restic -r "$REPOSITORY" snapshots --latest 1 >/dev/null
+    log "Creating an encrypted private-workspace snapshot."
+    (
+        cd "$PRIVATE"
+        restic -r "$REPOSITORY" backup . \
+            --tag swarm-private \
+            --exclude .cache \
+            --exclude temp
+    )
+    log "Checking encrypted repository metadata."
+    restic -r "$REPOSITORY" check
+    printf 'saved\n' >"$STATE/vault.status"
+    log "Encrypted snapshot and verification completed."
+}
+
+cmd_vault_init() {
+    command -v restic >/dev/null || die "Restic is missing from the image."
+    [[ ! -e "$REPOSITORY/config" ]] \
+        || die "The encrypted vault is already initialized."
+    mkdir -p "$REPOSITORY"
+    prompt_password "Choose vault password: "
+    local first="$RESTIC_PASSWORD" second
+    IFS= read -r -s -p "Repeat vault password: " second </dev/tty
+    printf '\n' >/dev/tty
+    [[ "$first" == "$second" ]] || die "Passwords did not match."
+    unset second
+    export RESTIC_PASSWORD="$first"
+    restic -r "$REPOSITORY" init
+    ensure_private_tree
+    printf 'Swarm private vault version 1\n' >"$PRIVATE/.vault-version"
+    (cd "$PRIVATE" && restic -r "$REPOSITORY" backup . --tag swarm-private --tag initial)
+    restic -r "$REPOSITORY" check
+    find "$PRIVATE" -xdev -type f -delete
+    find "$PRIVATE" -xdev -depth -type d -empty -delete
+    printf 'locked\n' >"$STATE/vault.status"
+    log "Encrypted vault initialized and locked."
+}
+
+cmd_open() {
+    ensure_repo
+    if [[ -f "$PRIVATE/.vault-version" ]]; then
+        log "Private workspace is already unlocked."
+        start_services
+        return
+    fi
+    if [[ -d "$PRIVATE" ]] && find "$PRIVATE" -mindepth 1 -print -quit | grep -q .; then
+        die "$PRIVATE contains data but no vault marker. Move it aside manually before opening."
+    fi
+    prompt_password
+    restic -r "$REPOSITORY" snapshots --latest 1 >/dev/null
+    mkdir -p "$PRIVATE"
+    log "Restoring the encrypted vault into temporary container storage."
+    if ! restic -r "$REPOSITORY" restore latest --target "$PRIVATE"; then
+        find "$PRIVATE" -xdev -type f -delete || true
+        find "$PRIVATE" -xdev -depth -type d -empty -delete || true
+        die "Vault restore failed."
+    fi
+    [[ -f "$PRIVATE/.vault-version" ]] \
+        || die "Vault marker was not restored; refusing to start."
+    ensure_private_tree
+    printf 'unlocked\n' >"$STATE/vault.status"
+    forget_password
+    start_services
+    log "Vault unlocked. The password has been removed from the environment."
+}
+
+cmd_close() {
+    [[ -d "$PRIVATE" ]] || die "The private workspace is already absent."
+    stop_services
+    if ! save_vault; then
+        printf 'close-failed\n' >"$STATE/vault.status"
+        die "Encrypted save failed. Plaintext was preserved at $PRIVATE for retry."
+    fi
+    forget_password
+    log "Removing temporary plaintext from the container filesystem."
+    find "$PRIVATE" -xdev -type f -delete
+    find "$PRIVATE" -xdev -type l -delete
+    find "$PRIVATE" -xdev -depth -type d -empty -delete
+    sync
+    [[ ! -e "$PRIVATE" ]] \
+        || die "Temporary workspace could not be completely removed. Do not terminate yet."
+    printf 'safe-to-terminate\n' >"$STATE/vault.status"
+    printf '\nSAFE TO TERMINATE POD\n'
+    printf 'Cloud SSD deletion is practical deletion, not a forensic erasure guarantee.\n'
+}
+
+cmd_status() {
+    printf 'Vault: %s\n' "$(cat "$STATE/vault.status" 2>/dev/null || printf uninitialized)"
+    for service in comfy swarm proxy; do
+        if pid_is_ours "$service"; then
+            printf '%s: running (PID %s)\n' "$service" "$(cat "$STATE/$service.pid")"
+        else
+            printf '%s: stopped\n' "$service"
+        fi
+    done
+    if [[ -d "$PRIVATE" ]]; then
+        du -sh "$PRIVATE" 2>/dev/null | sed 's/^/Temporary plaintext: /'
+    else
+        printf 'Temporary plaintext: absent\n'
+    fi
+    [[ -f "$REPOSITORY/config" ]] \
+        && du -sh "$REPOSITORY" 2>/dev/null | sed 's/^/Encrypted vault: /'
+}
+
+cmd_prune() {
+    ensure_repo
+    prompt_password
+    restic -r "$REPOSITORY" forget \
+        --keep-last 5 --keep-daily 7 --keep-weekly 4 --prune
+    restic -r "$REPOSITORY" check
+    log "Old encrypted snapshots pruned."
+}
+
+usage() {
+    cat <<'EOF'
+Usage: swarmctl <command>
+
+  vault-init  Initialize the encrypted private vault once
+  open        Unlock the vault and start ComfyUI + SwarmUI
+  save        Create and verify an encrypted snapshot
+  close       Stop, save, verify, and delete temporary plaintext
+  status      Show vault and service status
+  start       Start services when the vault is already unlocked
+  stop        Stop services without locking
+  prune       Apply the encrypted snapshot retention policy
+EOF
+}
+
+case "${1:-}" in
+    vault-init) cmd_vault_init ;;
+    open) cmd_open ;;
+    save) save_vault ;;
+    close) cmd_close ;;
+    status) cmd_status ;;
+    start)
+        [[ -f "$PRIVATE/.vault-version" ]] || die "The vault is locked. Run swarm-open."
+        start_services
+        ;;
+    stop) stop_services ;;
+    prune) cmd_prune ;;
+    *) usage; exit 2 ;;
+esac

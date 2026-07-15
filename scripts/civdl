@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Download one trusted Civitai SafeTensor without storing the API token."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import pathlib
+import urllib.parse
+import urllib.request
+
+
+TARGETS = {
+    "public-model": pathlib.Path("/workspace/public/models/checkpoints"),
+    "public-lora": pathlib.Path("/workspace/public/lora"),
+    "private-model": pathlib.Path("/root/swarm-private/models/checkpoints"),
+    "private-lora": pathlib.Path("/root/swarm-private/lora"),
+}
+
+
+def fail(message: str) -> "NoReturn":
+    raise SystemExit(f"ERROR: {message}")
+
+
+def request_json(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=30) as response:
+        return json.load(response)
+
+
+def sha256(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        usage="civdl {public-model,public-lora,private-model,private-lora} MODEL_VERSION_ID"
+    )
+    parser.add_argument("scope", choices=TARGETS)
+    parser.add_argument("version_id", type=int)
+    args = parser.parse_args()
+
+    target = TARGETS[args.scope]
+    if args.scope.startswith("private-") and not pathlib.Path(
+        "/root/swarm-private/.vault-version"
+    ).is_file():
+        fail("the private vault is locked; run swarm-open first")
+
+    metadata = request_json(
+        f"https://civitai.com/api/v1/model-versions/{args.version_id}"
+    )
+    safe_files = []
+    for item in metadata.get("files", []):
+        name = pathlib.Path(item.get("name", "")).name
+        file_metadata = item.get("metadata") or {}
+        if (
+            name.lower().endswith(".safetensors")
+            and str(file_metadata.get("format", "")).lower() == "safetensor"
+            and str(item.get("pickleScanResult", "")).lower() == "success"
+            and str(item.get("virusScanResult", "")).lower() == "success"
+        ):
+            safe_files.append(item)
+
+    if not safe_files:
+        fail("no SafeTensor with successful pickle and virus scans was found")
+    primary = [item for item in safe_files if item.get("primary")]
+    candidates = primary or safe_files
+    if len(candidates) != 1:
+        names = ", ".join(item.get("name", "unnamed") for item in candidates)
+        fail(f"multiple acceptable files require explicit review: {names}")
+
+    item = candidates[0]
+    name = pathlib.Path(item["name"]).name
+    expected = str((item.get("hashes") or {}).get("SHA256", "")).lower()
+    if len(expected) != 64:
+        fail("Civitai metadata did not provide a valid SHA-256 hash")
+
+    target.mkdir(parents=True, exist_ok=True)
+    destination = target / name
+    partial = target / f".{name}.part"
+    if destination.exists() and sha256(destination) == expected:
+        print(f"Already verified: {destination}")
+        return
+
+    token = getpass.getpass("Civitai API token (not stored): ")
+    if not token:
+        fail("token cannot be empty")
+    download_url = item.get("downloadUrl") or (
+        f"https://civitai.com/api/download/models/{args.version_id}"
+    )
+    separator = "&" if "?" in download_url else "?"
+    authenticated_url = (
+        f"{download_url}{separator}{urllib.parse.urlencode({'token': token})}"
+    )
+    token = ""
+
+    print(f"Downloading {name} to {target}")
+    request = urllib.request.Request(
+        authenticated_url, headers={"User-Agent": "swarm-civdl/1"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response, partial.open(
+            "wb"
+        ) as output:
+            total = int(response.headers.get("Content-Length", "0"))
+            downloaded = 0
+            while True:
+                chunk = response.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                output.write(chunk)
+                downloaded += len(chunk)
+                if total:
+                    print(
+                        f"\r{downloaded / 1e9:.2f}/{total / 1e9:.2f} GB",
+                        end="",
+                        flush=True,
+                    )
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+    print()
+
+    actual = sha256(partial)
+    if actual != expected:
+        partial.unlink(missing_ok=True)
+        fail(f"SHA-256 mismatch: expected {expected}, got {actual}")
+    os.replace(partial, destination)
+    print(f"Verified SHA-256 and installed: {destination}")
+
+
+if __name__ == "__main__":
+    main()
