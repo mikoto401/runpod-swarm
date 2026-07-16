@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
+import html
 import json
 import os
 import pathlib
@@ -13,6 +14,7 @@ import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from typing import NoReturn
 
 
@@ -31,13 +33,62 @@ TARGETS = {
     "private-upscaler": pathlib.Path("/root/swarm-private/models/upscale_models"),
 }
 
+USER_AGENT = "swarm-civdl/2"
+MAX_PREVIEW_BYTES = 20 * 1024 * 1024
+MAX_DESCRIPTION_CHARS = 50_000
+PREVIEW_CONTENT_TYPES = {
+    "image/jpeg": ".preview.jpg",
+    "image/png": ".preview.png",
+    "image/webp": ".preview.webp",
+}
+PREVIEW_SUFFIXES = tuple(PREVIEW_CONTENT_TYPES.values())
+
+
+class TextExtractor(HTMLParser):
+    """Turn Civitai's HTML descriptions into safe plain text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"br", "p", "div", "li", "pre", "h1", "h2", "h3", "h4", "h5", "h6"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"p", "div", "li", "pre", "h1", "h2", "h3", "h4", "h5", "h6"}:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
+def plain_text(value: object) -> str:
+    parser = TextExtractor()
+    parser.feed(str(value or ""))
+    raw = html.unescape("".join(parser.parts))
+    lines = [" ".join(line.split()) for line in raw.splitlines()]
+    text = "\n".join(line for line in lines if line).strip()
+    if len(text) > MAX_DESCRIPTION_CHARS:
+        return text[:MAX_DESCRIPTION_CHARS].rstrip() + "…"
+    return text
+
+
+def is_trusted_civitai_url(url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    hostname = (parts.hostname or "").lower()
+    return parts.scheme == "https" and (
+        hostname == "civitai.com" or hostname.endswith(".civitai.com")
+    )
+
 
 def fail(message: str) -> NoReturn:
     raise SystemExit(f"ERROR: {message}")
 
 
 def request_json(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=30) as response:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response)
 
 
@@ -77,6 +128,142 @@ def select_single_candidate(safe_files: list) -> dict:
         names = ", ".join(item.get("name", "unnamed") for item in candidates)
         fail(f"multiple acceptable files require explicit review: {names}")
     return candidates[0]
+
+
+def build_swarm_metadata(
+    version: dict, model: dict, version_id: int, fallback_name: str
+) -> dict[str, str]:
+    model_id = version.get("modelId") or model.get("id")
+    source = (
+        f"https://civitai.com/models/{model_id}?modelVersionId={version_id}"
+        if model_id
+        else f"https://civitai.com/api/v1/model-versions/{version_id}"
+    )
+    model_name = str(model.get("name") or "").strip()
+    version_name = str(version.get("name") or "").strip()
+    title = " - ".join(part for part in (model_name, version_name) if part)
+    description_parts = [f"Source: {source}"]
+    for value in (version.get("description"), model.get("description")):
+        text = plain_text(value)
+        if text:
+            description_parts.append(text)
+    metadata = {
+        "modelspec.title": title or fallback_name,
+        "modelspec.description": "\n\n".join(description_parts),
+        "modelspec.source": source,
+    }
+    creator = model.get("creator") or {}
+    if creator.get("username"):
+        metadata["modelspec.author"] = str(creator["username"])
+    trained_words = version.get("trainedWords") or []
+    if trained_words:
+        metadata["modelspec.trigger_phrase"] = "; ".join(map(str, trained_words))
+    tags = model.get("tags") or []
+    if tags:
+        metadata["modelspec.tags"] = ", ".join(map(str, tags))
+    if version.get("createdAt"):
+        metadata["modelspec.date"] = str(version["createdAt"])
+    if version.get("baseModel"):
+        metadata["modelspec.usage_hint"] = str(version["baseModel"])
+    return metadata
+
+
+def select_preview_url(version: dict) -> str | None:
+    for item in version.get("images") or []:
+        url = str(item.get("url") or "")
+        if item.get("type") == "image" and is_trusted_civitai_url(url):
+            return url
+    return None
+
+
+def preview_matches_content_type(path: pathlib.Path, content_type: str) -> bool:
+    with path.open("rb") as handle:
+        header = handle.read(12)
+    if content_type == "image/jpeg":
+        return header.startswith(b"\xff\xd8\xff")
+    if content_type == "image/png":
+        return header.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/webp":
+        return header.startswith(b"RIFF") and header[8:12] == b"WEBP"
+    return False
+
+
+def write_sidecar(destination: pathlib.Path, metadata: dict[str, str]) -> None:
+    sidecar = destination.with_suffix(".swarm.json")
+    if sidecar.exists():
+        print(f"Keeping existing SwarmUI metadata: {sidecar}")
+        return
+    partial = sidecar.with_name(f".{sidecar.name}.part")
+    partial.write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(partial, sidecar)
+    print(f"Installed SwarmUI metadata: {sidecar}")
+
+
+def download_preview(destination: pathlib.Path, version: dict) -> None:
+    stem = destination.with_suffix("")
+    if any(stem.with_name(stem.name + suffix).exists() for suffix in PREVIEW_SUFFIXES):
+        print(f"Keeping existing SwarmUI preview for: {destination.name}")
+        return
+    url = select_preview_url(version)
+    if not url:
+        print("No trusted Civitai preview image was available.")
+        return
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    partial: pathlib.Path | None = None
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+            suffix = PREVIEW_CONTENT_TYPES.get(content_type)
+            if not suffix:
+                print(f"Skipping preview with unsupported content type: {content_type}")
+                return
+            declared = int(response.headers.get("Content-Length", "0"))
+            if declared > MAX_PREVIEW_BYTES:
+                print(f"Skipping preview larger than {MAX_PREVIEW_BYTES / 1e6:.0f} MB.")
+                return
+            preview = stem.with_name(stem.name + suffix)
+            partial = preview.with_name(f".{preview.name}.part")
+            total = 0
+            with partial.open("wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_PREVIEW_BYTES:
+                        output.close()
+                        partial.unlink(missing_ok=True)
+                        print(f"Skipping preview larger than {MAX_PREVIEW_BYTES / 1e6:.0f} MB.")
+                        return
+                    output.write(chunk)
+            if not preview_matches_content_type(partial, content_type):
+                partial.unlink(missing_ok=True)
+                print("Skipping preview whose bytes do not match its image content type.")
+                return
+            os.replace(partial, preview)
+            print(f"Installed SwarmUI preview: {preview}")
+    except (OSError, urllib.error.HTTPError, urllib.error.URLError) as exc:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+        print(f"WARNING: Could not download optional preview image: {exc}")
+
+
+def install_swarm_metadata(
+    destination: pathlib.Path, version: dict, version_id: int
+) -> None:
+    model: dict = {}
+    model_id = version.get("modelId")
+    if model_id:
+        try:
+            model = request_json(f"https://civitai.com/api/v1/models/{int(model_id)}")
+        except (ValueError, urllib.error.HTTPError, urllib.error.URLError) as exc:
+            print(f"WARNING: Could not fetch optional model description: {exc}")
+    metadata = build_swarm_metadata(version, model, version_id, destination.stem)
+    write_sidecar(destination, metadata)
+    download_preview(destination, version)
 
 
 def main() -> None:
@@ -120,6 +307,7 @@ def main() -> None:
     partial = target / f".{name}.part"
     if destination.exists() and sha256(destination) == expected:
         print(f"Already verified: {destination}")
+        install_swarm_metadata(destination, metadata, args.version_id)
         return
 
     download_url = item.get("downloadUrl") or (
@@ -129,6 +317,7 @@ def main() -> None:
     partial_size = partial.stat().st_size if partial.exists() else 0
     if partial_size and expected_size and partial_size >= expected_size:
         if verify_and_install(partial, destination, expected):
+            install_swarm_metadata(destination, metadata, args.version_id)
             return
         partial_size = 0
     remaining = max(0, expected_size - partial_size) if expected_size else 0
@@ -144,11 +333,7 @@ def main() -> None:
     if partial_size:
         print(f"Resuming from {partial_size / 1e9:.2f} GB")
 
-    parts = urllib.parse.urlsplit(download_url)
-    hostname = parts.hostname or ""
-    if parts.scheme != "https" or not (
-        hostname == "civitai.com" or hostname.endswith(".civitai.com")
-    ):
+    if not is_trusted_civitai_url(download_url):
         fail(f"refusing to send the API token to untrusted download URL: {download_url}")
 
     token = getpass.getpass("Civitai API token (not stored): ")
@@ -160,7 +345,7 @@ def main() -> None:
     )
     token = ""
 
-    headers = {"User-Agent": "swarm-civdl/1"}
+    headers = {"User-Agent": USER_AGENT}
     if partial_size:
         headers["Range"] = f"bytes={partial_size}-"
     request = urllib.request.Request(
@@ -189,6 +374,7 @@ def main() -> None:
     except urllib.error.HTTPError as error:
         if error.code == 416:
             if verify_and_install(partial, destination, expected):
+                install_swarm_metadata(destination, metadata, args.version_id)
                 return
             fail(
                 "server rejected the resume range and the partial did not "
@@ -207,6 +393,7 @@ def main() -> None:
         fail(f"SHA-256 mismatch: expected {expected}, got {actual}")
     os.replace(partial, destination)
     print(f"Verified SHA-256 and installed: {destination}")
+    install_swarm_metadata(destination, metadata, args.version_id)
 
 
 if __name__ == "__main__":

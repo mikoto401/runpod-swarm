@@ -21,7 +21,7 @@ data are copied into the image.
 ## Next image
 
 ```text
-ghcr.io/mikoto401/runpod-swarm:v1.0.3
+ghcr.io/mikoto401/runpod-swarm:v1.0.4
 ```
 
 This tag is created only after the source checks pass. The GHCR package is
@@ -60,7 +60,7 @@ delete that legacy copy until the new image passes its first real generation.
 
 ## RunPod template
 
-- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.3`
+- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.4`
 - Container disk: 50 GB
 - Persistent volume disk: 0 GB
 - HTTP ports: `7801`
@@ -164,7 +164,11 @@ civdl public-upscaler MODEL_VERSION_ID
 
 Replace `public-` with `private-` for encrypted storage. Private downloads
 require an open vault. Interrupted downloads are resumable. The Civitai token is
-prompted through the terminal and is not stored.
+prompted through the terminal and is not stored. After installing the verified
+SafeTensor, `civdl` also creates a SwarmUI `.swarm.json` sidecar containing the
+Civitai title, description, creator, trigger words, tags, date, and source URL,
+and downloads one trusted preview image. Existing sidecars and previews are
+preserved so user edits are never overwritten.
 
 ## Security boundary
 

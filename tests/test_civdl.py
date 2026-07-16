@@ -67,5 +67,65 @@ class SelectSingleCandidateTests(unittest.TestCase):
             civdl.select_single_candidate(files)
 
 
+class MetadataTests(unittest.TestCase):
+    def test_plain_text_removes_html(self):
+        self.assertEqual(
+            civdl.plain_text("<p>Hello &amp; welcome</p><p>Second line</p>"),
+            "Hello & welcome\nSecond line",
+        )
+
+    def test_build_swarm_metadata(self):
+        version = {
+            "modelId": 123,
+            "name": "Version One",
+            "description": "<p>Version description</p>",
+            "createdAt": "2026-01-02T03:04:05Z",
+            "baseModel": "Illustrious",
+            "trainedWords": ["word one", "word two"],
+        }
+        model = {
+            "name": "Model Name",
+            "description": "<p>Model description</p>",
+            "creator": {"username": "creator"},
+            "tags": ["anime", "style"],
+        }
+        result = civdl.build_swarm_metadata(version, model, 456, "fallback")
+        self.assertEqual(result["modelspec.title"], "Model Name - Version One")
+        self.assertIn("https://civitai.com/models/123?modelVersionId=456", result["modelspec.description"])
+        self.assertIn("Version description", result["modelspec.description"])
+        self.assertEqual(result["modelspec.author"], "creator")
+        self.assertEqual(result["modelspec.trigger_phrase"], "word one; word two")
+        self.assertEqual(result["modelspec.tags"], "anime, style")
+        self.assertEqual(result["modelspec.usage_hint"], "Illustrious")
+
+    def test_preview_requires_trusted_image_url(self):
+        version = {
+            "images": [
+                {"type": "video", "url": "https://image.civitai.com/video.mp4"},
+                {"type": "image", "url": "https://example.com/untrusted.jpg"},
+                {"type": "image", "url": "https://image.civitai.com/preview.jpeg"},
+            ]
+        }
+        self.assertEqual(
+            civdl.select_preview_url(version),
+            "https://image.civitai.com/preview.jpeg",
+        )
+
+    def test_civitai_url_validation(self):
+        self.assertTrue(civdl.is_trusted_civitai_url("https://civitai.com/file"))
+        self.assertTrue(civdl.is_trusted_civitai_url("https://image.civitai.com/file"))
+        self.assertFalse(civdl.is_trusted_civitai_url("http://civitai.com/file"))
+        self.assertFalse(civdl.is_trusted_civitai_url("https://civitai.com.example.org/file"))
+
+    def test_preview_magic(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "preview"
+            path.write_bytes(b"\xff\xd8\xffjpeg")
+            self.assertTrue(civdl.preview_matches_content_type(path, "image/jpeg"))
+            self.assertFalse(civdl.preview_matches_content_type(path, "image/png"))
+
+
 if __name__ == "__main__":
     unittest.main()
