@@ -12,6 +12,9 @@ python3 tests/test_civdl.py
 grep -q '^FROM runpod/comfyui:1\.4\.4-cuda12\.8$' Dockerfile
 grep -q '^COMFY_APP=/opt/comfyui-baked$' scripts/swarmctl
 grep -q 'mountpoint -q /workspace' scripts/download-official-models
+grep -q '1627e4c11f877b56e9cc7b21358dcb663376cde5' scripts/download-official-models
+grep -q 'b641c9eb10b43f26538177aa8f0fef8b9fc2a153afd1431d0a062a84c49ce6d0' scripts/download-official-models
+grep -q '\$BASE/upscale_models/2x-AnimeSharpV4_Fast_RCAN_PU\.safetensors' scripts/download-official-models
 grep -q 'os.path.ismount("/workspace")' scripts/civdl
 grep -q 'exec ./src/bin/live_release/SwarmUI' scripts/swarmctl
 grep -q 'ln -s "$PRIVATE/output" "$output_path"' scripts/swarmctl

@@ -21,7 +21,7 @@ data are copied into the image.
 ## Next image
 
 ```text
-ghcr.io/mikoto401/runpod-swarm:v1.0.4
+ghcr.io/mikoto401/runpod-swarm:v1.0.5
 ```
 
 This tag is created only after the source checks pass. The GHCR package is
@@ -60,7 +60,7 @@ delete that legacy copy until the new image passes its first real generation.
 
 ## RunPod template
 
-- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.4`
+- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.5`
 - Container disk: 50 GB
 - Persistent volume disk: 0 GB
 - HTTP ports: `7801`
@@ -147,6 +147,11 @@ Download and verify the initial public model set:
 ```bash
 download-official-models
 ```
+
+This installs Illustrious XL, Anima's diffusion model/text encoder/VAE, and the
+SafeTensor `2x-AnimeSharpV4_Fast_RCAN_PU` upscaler. Every URL is pinned to a
+specific source revision and every completed file must match its pinned
+SHA-256 checksum before installation.
 
 Download a Civitai resource after reviewing the model-version ID. Every scope
 accepts only `.safetensors` files with successful Civitai pickle and virus scans:

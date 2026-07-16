@@ -48,4 +48,10 @@ download \
   'a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f' \
   '254 MB'
 
+download \
+  'https://huggingface.co/Kim2091/2x-AnimeSharpV4/resolve/1627e4c11f877b56e9cc7b21358dcb663376cde5/2x-AnimeSharpV4_Fast_RCAN_PU.safetensors?download=true' \
+  "$BASE/upscale_models/2x-AnimeSharpV4_Fast_RCAN_PU.safetensors" \
+  'b641c9eb10b43f26538177aa8f0fef8b9fc2a153afd1431d0a062a84c49ce6d0' \
+  '31.4 MB'
+
 printf 'All official model files passed SHA-256 verification.\n'
