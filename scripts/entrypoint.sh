@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+if ! command -v mountpoint >/dev/null || ! mountpoint -q /workspace; then
+    printf 'WARNING: /workspace is not a separate mount. Attach the RunPod network volume before storing persistent data.\n'
+fi
+
 mkdir -p \
     /run/sshd \
     /root/.ssh \
@@ -25,13 +29,12 @@ if [[ -n "${PUBLIC_KEY:-}" ]]; then
     chmod 600 /root/.ssh/authorized_keys
 fi
 
-# Key-only SSH. RunPod's Web Terminal remains available even without PUBLIC_KEY.
-sed -i \
-    -e 's/^#\?PasswordAuthentication .*/PasswordAuthentication no/' \
-    -e 's/^#\?PermitRootLogin .*/PermitRootLogin prohibit-password/' \
-    /etc/ssh/sshd_config
-
-/usr/sbin/sshd
+# Key-only SSH regardless of base-image config (command-line options override
+# sshd_config and its includes). RunPod's Web Terminal remains available.
+/usr/sbin/sshd \
+    -o PasswordAuthentication=no \
+    -o KbdInteractiveAuthentication=no \
+    -o PermitRootLogin=prohibit-password
 
 cat <<'EOF'
 RunPod Swarm image ready.

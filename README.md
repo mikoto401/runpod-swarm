@@ -18,14 +18,15 @@ only on the temporary Pod container disk while the vault is open.
 No models, API tokens, vault password, registry token, decrypted data, or vault
 data are copied into the image.
 
-## Published image
+## Next image
 
 ```text
-ghcr.io/mikoto401/runpod-swarm:v1.0.1
+ghcr.io/mikoto401/runpod-swarm:v1.0.2
 ```
 
-The GHCR package is public, so RunPod does not need registry credentials. Keep
-the RunPod template itself private.
+This tag is created only after the source checks pass. The GHCR package is
+public, so RunPod does not need registry credentials. Keep the RunPod template
+itself private.
 
 ## Storage layout
 
@@ -59,7 +60,7 @@ delete that legacy copy until the new image passes its first real generation.
 
 ## RunPod template
 
-- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.1`
+- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.2`
 - Container disk: 50 GB
 - Persistent volume disk: 0 GB
 - HTTP ports: `7801`
@@ -68,6 +69,9 @@ delete that legacy copy until the new image passes its first real generation.
 - Leave the container start command empty
 
 Attach the network volume when deploying the Pod. It must mount at `/workspace`.
+The lifecycle and download commands verify that `/workspace` is a separate
+mount, but Linux cannot prove from that check alone that it is the intended
+RunPod network volume. Confirm the attached volume in the RunPod deployment UI.
 
 ## First custom Pod
 

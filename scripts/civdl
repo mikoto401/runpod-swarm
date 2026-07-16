@@ -10,8 +10,10 @@ import json
 import os
 import pathlib
 import shutil
+import urllib.error
 import urllib.parse
 import urllib.request
+from typing import NoReturn
 
 
 TARGETS = {
@@ -30,7 +32,7 @@ TARGETS = {
 }
 
 
-def fail(message: str) -> "NoReturn":
+def fail(message: str) -> NoReturn:
     raise SystemExit(f"ERROR: {message}")
 
 
@@ -47,6 +49,36 @@ def sha256(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def verify_and_install(partial: pathlib.Path, destination: pathlib.Path, expected: str) -> bool:
+    """Install a finished partial if its hash matches; drop it if not."""
+    if sha256(partial) == expected:
+        os.replace(partial, destination)
+        print(f"Verified SHA-256 and installed: {destination}")
+        return True
+    partial.unlink(missing_ok=True)
+    return False
+
+
+def is_safe_file(item: dict) -> bool:
+    name = pathlib.Path(item.get("name", "")).name
+    file_metadata = item.get("metadata") or {}
+    return (
+        name.lower().endswith(".safetensors")
+        and str(file_metadata.get("format", "")).lower() == "safetensor"
+        and str(item.get("pickleScanResult", "")).lower() == "success"
+        and str(item.get("virusScanResult", "")).lower() == "success"
+    )
+
+
+def select_single_candidate(safe_files: list) -> dict:
+    primary = [item for item in safe_files if item.get("primary")]
+    candidates = primary or safe_files
+    if len(candidates) != 1:
+        names = ", ".join(item.get("name", "unnamed") for item in candidates)
+        fail(f"multiple acceptable files require explicit review: {names}")
+    return candidates[0]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         usage="civdl SCOPE MODEL_VERSION_ID"
@@ -55,36 +87,29 @@ def main() -> None:
     parser.add_argument("version_id", type=int)
     args = parser.parse_args()
 
+    if not os.path.ismount("/workspace"):
+        fail(
+            "/workspace is not a separate mount; attach the RunPod network "
+            "volume before downloading"
+        )
+
     target = TARGETS[args.scope]
     if args.scope.startswith("private-") and not pathlib.Path(
         "/root/swarm-private/.vault-version"
     ).is_file():
         fail("the private vault is locked; run swarm-open first")
 
-    metadata = request_json(
-        f"https://civitai.com/api/v1/model-versions/{args.version_id}"
-    )
-    safe_files = []
-    for item in metadata.get("files", []):
-        name = pathlib.Path(item.get("name", "")).name
-        file_metadata = item.get("metadata") or {}
-        if (
-            name.lower().endswith(".safetensors")
-            and str(file_metadata.get("format", "")).lower() == "safetensor"
-            and str(item.get("pickleScanResult", "")).lower() == "success"
-            and str(item.get("virusScanResult", "")).lower() == "success"
-        ):
-            safe_files.append(item)
+    try:
+        metadata = request_json(
+            f"https://civitai.com/api/v1/model-versions/{args.version_id}"
+        )
+    except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+        fail(f"could not fetch model-version {args.version_id}: {exc}")
+    safe_files = [item for item in metadata.get("files", []) if is_safe_file(item)]
 
     if not safe_files:
         fail("no SafeTensor with successful pickle and virus scans was found")
-    primary = [item for item in safe_files if item.get("primary")]
-    candidates = primary or safe_files
-    if len(candidates) != 1:
-        names = ", ".join(item.get("name", "unnamed") for item in candidates)
-        fail(f"multiple acceptable files require explicit review: {names}")
-
-    item = candidates[0]
+    item = select_single_candidate(safe_files)
     name = pathlib.Path(item["name"]).name
     expected = str((item.get("hashes") or {}).get("SHA256", "")).lower()
     if len(expected) != 64:
@@ -102,6 +127,10 @@ def main() -> None:
     )
     expected_size = int(float(item.get("sizeKB") or 0) * 1000)
     partial_size = partial.stat().st_size if partial.exists() else 0
+    if partial_size and expected_size and partial_size >= expected_size:
+        if verify_and_install(partial, destination, expected):
+            return
+        partial_size = 0
     remaining = max(0, expected_size - partial_size) if expected_size else 0
     free = shutil.disk_usage(target).free
     if remaining and free < remaining:
@@ -114,6 +143,13 @@ def main() -> None:
     print(f"Downloading {name} ({size_text}) to {target}")
     if partial_size:
         print(f"Resuming from {partial_size / 1e9:.2f} GB")
+
+    parts = urllib.parse.urlsplit(download_url)
+    hostname = parts.hostname or ""
+    if parts.scheme != "https" or not (
+        hostname == "civitai.com" or hostname.endswith(".civitai.com")
+    ):
+        fail(f"refusing to send the API token to untrusted download URL: {download_url}")
 
     token = getpass.getpass("Civitai API token (not stored): ")
     if not token:
@@ -150,6 +186,16 @@ def main() -> None:
                             end="",
                             flush=True,
                         )
+    except urllib.error.HTTPError as error:
+        if error.code == 416:
+            if verify_and_install(partial, destination, expected):
+                return
+            fail(
+                "server rejected the resume range and the partial did not "
+                "verify; stale partial removed - rerun to restart the download"
+            )
+        print(f"\nDownload interrupted; resumable partial kept at {partial}")
+        raise
     except Exception:
         print(f"\nDownload interrupted; resumable partial kept at {partial}")
         raise

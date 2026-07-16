@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+if ! command -v mountpoint >/dev/null || ! mountpoint -q /workspace; then
+    printf 'ERROR: /workspace is not a separate mount; attach the RunPod network volume before downloading models.\n' >&2
+    exit 1
+fi
+
 download() {
     local url="$1" target="$2" expected="$3" size="$4"
     mkdir -p "$(dirname "$target")"
@@ -10,7 +15,10 @@ download() {
     fi
     printf 'Downloading %s (%s)...\n' "$(basename "$target")" "$size"
     wget --continue --progress=bar:force:noscroll -O "$target.part" "$url"
-    printf '%s  %s\n' "$expected" "$target.part" | sha256sum -c -
+    if ! printf '%s  %s\n' "$expected" "$target.part" | sha256sum -c -; then
+        rm -f -- "$target.part"
+        exit 1
+    fi
     mv "$target.part" "$target"
 }
 

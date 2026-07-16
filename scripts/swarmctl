@@ -6,13 +6,20 @@ SWARM_APP=/opt/swarmui
 COMFY_APP=/opt/comfyui-baked
 COMFY_PY=/opt/runpod-swarm/venv-cu130/bin/python
 STATE="$WORKSPACE/state"
+RUNTIME=/run/runpod-swarm
 REPOSITORY="$WORKSPACE/vault"
 PRIVATE=/root/swarm-private
 LOG="$STATE/swarmctl.log"
 MODEL_CONFIG=/opt/runpod-swarm/extra_model_paths.yaml
 PROXY_CONFIG=/opt/runpod-swarm/nginx.conf
 
+if ! command -v mountpoint >/dev/null || ! mountpoint -q "$WORKSPACE"; then
+    printf 'ERROR: %s is not a separate mount; attach the RunPod network volume before using swarmctl.\n' "$WORKSPACE" >&2
+    exit 1
+fi
+
 mkdir -p "$STATE"
+mkdir -p "$RUNTIME"
 umask 077
 
 log() {
@@ -104,43 +111,61 @@ prepare_swarm() {
 }
 
 pid_is_ours() {
-    local service="$1"
-    [[ -s "$STATE/$service.pid" && -s "$STATE/$service.pod" ]] || return 1
-    [[ "$(cat "$STATE/$service.pod")" == "$(hostname)" ]] || return 1
-    kill -0 "$(cat "$STATE/$service.pid")" 2>/dev/null
+    local service="$1" pid expected
+    [[ -s "$RUNTIME/$service.pid" ]] || return 1
+    pid="$(cat "$RUNTIME/$service.pid")"
+    kill -0 "$pid" 2>/dev/null || return 1
+    case "$service" in
+        comfy) expected=main.py ;;
+        swarm) expected=SwarmUI ;;
+        proxy) expected=nginx ;;
+        *) return 1 ;;
+    esac
+    grep -qa "$expected" "/proc/$pid/cmdline" 2>/dev/null
 }
 
 record_pid() {
     local service="$1" pid="$2"
-    printf '%s\n' "$pid" >"$STATE/$service.pid"
-    hostname >"$STATE/$service.pod"
+    printf '%s\n' "$pid" >"$RUNTIME/$service.pid"
 }
 
 stop_service() {
     local service="$1"
     if ! pid_is_ours "$service"; then
-        rm -f "$STATE/$service.pid" "$STATE/$service.pod"
+        rm -f "$RUNTIME/$service.pid"
         return
     fi
     local pid
-    pid="$(cat "$STATE/$service.pid")"
+    pid="$(cat "$RUNTIME/$service.pid")"
     log "Stopping $service PID $pid."
-    kill -TERM "$pid"
+    if ! kill -TERM "$pid" 2>/dev/null && pid_is_ours "$service"; then
+        die "Failed to send SIGTERM to $service PID $pid. Plaintext was preserved."
+    fi
     for _ in $(seq 1 30); do
-        kill -0 "$pid" 2>/dev/null || break
+        pid_is_ours "$service" || break
         sleep 1
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_is_ours "$service"; then
         log "WARNING: $service did not stop within 30 seconds; sending SIGKILL."
-        kill -KILL "$pid"
+        if ! kill -KILL "$pid" 2>/dev/null && pid_is_ours "$service"; then
+            die "Failed to send SIGKILL to $service PID $pid. Plaintext was preserved."
+        fi
+        for _ in $(seq 1 50); do
+            pid_is_ours "$service" || break
+            sleep 0.1
+        done
     fi
-    rm -f "$STATE/$service.pid" "$STATE/$service.pod"
+    if pid_is_ours "$service"; then
+        die "$service PID $pid is still running. Plaintext was preserved; do not terminate the Pod."
+    fi
+    wait "$pid" 2>/dev/null || true
+    rm -f "$RUNTIME/$service.pid"
 }
 
 start_comfy() {
     prepare_comfy
     if pid_is_ours comfy; then
-        log "ComfyUI is already running with PID $(cat "$STATE/comfy.pid")."
+        log "ComfyUI is already running with PID $(cat "$RUNTIME/comfy.pid")."
         return
     fi
     (
@@ -170,7 +195,7 @@ start_comfy() {
 
 start_swarm() {
     if pid_is_ours swarm; then
-        log "SwarmUI is already running with PID $(cat "$STATE/swarm.pid")."
+        log "SwarmUI is already running with PID $(cat "$RUNTIME/swarm.pid")."
         return
     fi
     prepare_swarm
@@ -203,11 +228,13 @@ start_proxy() {
     fi
 
     local ui_password password_hash
-    mkdir -p /run/runpod-swarm
+    mkdir -p "$RUNTIME"
     ui_password="$(openssl rand -hex 16)"
     password_hash="$(printf '%s' "$ui_password" | openssl passwd -6 -stdin)"
-    printf 'swarm:%s\n' "$password_hash" >/run/runpod-swarm/htpasswd
-    chmod 600 /run/runpod-swarm/htpasswd
+    printf 'swarm:%s\n' "$password_hash" >"$RUNTIME/htpasswd"
+    chgrp www-data "$RUNTIME" "$RUNTIME/htpasswd"
+    chmod 750 "$RUNTIME"
+    chmod 640 "$RUNTIME/htpasswd"
     unset password_hash
 
     nginx -c "$PROXY_CONFIG" -g 'daemon off;' >>"$PRIVATE/logs/proxy.log" 2>&1 &
@@ -241,17 +268,17 @@ save_vault() {
     ensure_repo
     [[ -d "$PRIVATE" ]] || die "The private workspace is not unlocked."
     prompt_password
-    restic -r "$REPOSITORY" snapshots --tag swarm-private --latest 1 >/dev/null
+    restic -r "$REPOSITORY" snapshots --tag swarm-private --latest 1 >/dev/null || return 1
     log "Creating an encrypted private-workspace snapshot."
     (
         cd "$PRIVATE"
         restic -r "$REPOSITORY" backup . \
             --tag swarm-private \
-            --exclude .cache \
-            --exclude temp
-    )
+            --exclude "$PRIVATE/.cache" \
+            --exclude "$PRIVATE/temp"
+    ) || return 1
     log "Checking encrypted repository metadata."
-    restic -r "$REPOSITORY" check
+    restic -r "$REPOSITORY" check || return 1
     printf 'saved\n' >"$STATE/vault.status"
     log "Encrypted snapshot and verification completed."
 }
@@ -331,7 +358,7 @@ cmd_status() {
     printf 'Vault: %s\n' "$(cat "$STATE/vault.status" 2>/dev/null || printf uninitialized)"
     for service in comfy swarm proxy; do
         if pid_is_ours "$service"; then
-            printf '%s: running (PID %s)\n' "$service" "$(cat "$STATE/$service.pid")"
+            printf '%s: running (PID %s)\n' "$service" "$(cat "$RUNTIME/$service.pid")"
         else
             printf '%s: stopped\n' "$service"
         fi
@@ -341,8 +368,9 @@ cmd_status() {
     else
         printf 'Temporary plaintext: absent\n'
     fi
-    [[ -f "$REPOSITORY/config" ]] \
-        && du -sh "$REPOSITORY" 2>/dev/null | sed 's/^/Encrypted vault: /'
+    if [[ -f "$REPOSITORY/config" ]]; then
+        du -sh "$REPOSITORY" 2>/dev/null | sed 's/^/Encrypted vault: /'
+    fi
 }
 
 cmd_prune() {
