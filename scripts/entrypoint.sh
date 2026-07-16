@@ -6,13 +6,16 @@ mkdir -p \
     /root/.ssh \
     /workspace/public/models/checkpoints \
     /workspace/public/models/diffusion_models \
+    /workspace/public/models/embeddings \
     /workspace/public/models/text_encoders \
+    /workspace/public/models/controlnet \
+    /workspace/public/models/upscale_models \
     /workspace/public/models/vae \
     /workspace/public/lora \
     /workspace/state \
     /workspace/vault
 
-chmod 700 /root/.ssh /workspace/state
+chmod 700 /root/.ssh /workspace/state /workspace/vault
 ssh-keygen -A -q
 
 if [[ -n "${PUBLIC_KEY:-}" ]]; then

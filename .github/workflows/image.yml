@@ -17,6 +17,9 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Run source checks
+        run: bash tests/check.sh
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 

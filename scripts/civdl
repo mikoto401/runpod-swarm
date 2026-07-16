@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import urllib.parse
 import urllib.request
 
@@ -16,8 +17,16 @@ import urllib.request
 TARGETS = {
     "public-model": pathlib.Path("/workspace/public/models/checkpoints"),
     "public-lora": pathlib.Path("/workspace/public/lora"),
+    "public-vae": pathlib.Path("/workspace/public/models/vae"),
+    "public-embedding": pathlib.Path("/workspace/public/models/embeddings"),
+    "public-controlnet": pathlib.Path("/workspace/public/models/controlnet"),
+    "public-upscaler": pathlib.Path("/workspace/public/models/upscale_models"),
     "private-model": pathlib.Path("/root/swarm-private/models/checkpoints"),
     "private-lora": pathlib.Path("/root/swarm-private/lora"),
+    "private-vae": pathlib.Path("/root/swarm-private/models/vae"),
+    "private-embedding": pathlib.Path("/root/swarm-private/models/embeddings"),
+    "private-controlnet": pathlib.Path("/root/swarm-private/models/controlnet"),
+    "private-upscaler": pathlib.Path("/root/swarm-private/models/upscale_models"),
 }
 
 
@@ -40,7 +49,7 @@ def sha256(path: pathlib.Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        usage="civdl {public-model,public-lora,private-model,private-lora} MODEL_VERSION_ID"
+        usage="civdl SCOPE MODEL_VERSION_ID"
     )
     parser.add_argument("scope", choices=TARGETS)
     parser.add_argument("version_id", type=int)
@@ -88,42 +97,61 @@ def main() -> None:
         print(f"Already verified: {destination}")
         return
 
-    token = getpass.getpass("Civitai API token (not stored): ")
-    if not token:
-        fail("token cannot be empty")
     download_url = item.get("downloadUrl") or (
         f"https://civitai.com/api/download/models/{args.version_id}"
     )
+    expected_size = int(float(item.get("sizeKB") or 0) * 1000)
+    partial_size = partial.stat().st_size if partial.exists() else 0
+    remaining = max(0, expected_size - partial_size) if expected_size else 0
+    free = shutil.disk_usage(target).free
+    if remaining and free < remaining:
+        fail(
+            f"not enough free space: need approximately {remaining / 1e9:.2f} GB, "
+            f"have {free / 1e9:.2f} GB"
+        )
+
+    size_text = f"{expected_size / 1e9:.2f} GB" if expected_size else "size unknown"
+    print(f"Downloading {name} ({size_text}) to {target}")
+    if partial_size:
+        print(f"Resuming from {partial_size / 1e9:.2f} GB")
+
+    token = getpass.getpass("Civitai API token (not stored): ")
+    if not token:
+        fail("token cannot be empty")
     separator = "&" if "?" in download_url else "?"
     authenticated_url = (
         f"{download_url}{separator}{urllib.parse.urlencode({'token': token})}"
     )
     token = ""
 
-    print(f"Downloading {name} to {target}")
+    headers = {"User-Agent": "swarm-civdl/1"}
+    if partial_size:
+        headers["Range"] = f"bytes={partial_size}-"
     request = urllib.request.Request(
-        authenticated_url, headers={"User-Agent": "swarm-civdl/1"}
+        authenticated_url, headers=headers
     )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response, partial.open(
-            "wb"
-        ) as output:
-            total = int(response.headers.get("Content-Length", "0"))
-            downloaded = 0
-            while True:
-                chunk = response.read(8 * 1024 * 1024)
-                if not chunk:
-                    break
-                output.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    print(
-                        f"\r{downloaded / 1e9:.2f}/{total / 1e9:.2f} GB",
-                        end="",
-                        flush=True,
-                    )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            resumed = partial_size > 0 and response.status == 206
+            mode = "ab" if resumed else "wb"
+            downloaded = partial_size if resumed else 0
+            response_size = int(response.headers.get("Content-Length", "0"))
+            total = downloaded + response_size if response_size else expected_size
+            with partial.open(mode) as output:
+                while True:
+                    chunk = response.read(8 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        print(
+                            f"\r{downloaded / 1e9:.2f}/{total / 1e9:.2f} GB",
+                            end="",
+                            flush=True,
+                        )
     except Exception:
-        partial.unlink(missing_ok=True)
+        print(f"\nDownload interrupted; resumable partial kept at {partial}")
         raise
     print()
 

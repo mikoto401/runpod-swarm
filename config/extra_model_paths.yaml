@@ -1,17 +1,27 @@
 swarm_public:
   base_path: /workspace/public
   checkpoints: models/checkpoints
+  controlnet: models/controlnet
   diffusion_models: models/diffusion_models
+  embeddings: models/embeddings
   clip: models/text_encoders
   text_encoders: models/text_encoders
+  upscale_models: models/upscale_models
   vae: models/vae
   loras: lora
 
 swarm_private:
   base_path: /root/swarm-private
   checkpoints: models/checkpoints
+  controlnet: models/controlnet
   diffusion_models: models/diffusion_models
+  embeddings: models/embeddings
   clip: models/text_encoders
   text_encoders: models/text_encoders
+  upscale_models: models/upscale_models
   vae: models/vae
   loras: lora
+
+swarm_core_nodes:
+  base_path: /opt/swarmui/src/BuiltinExtensions/ComfyUIBackend
+  custom_nodes: ExtraNodes

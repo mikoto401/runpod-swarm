@@ -25,7 +25,11 @@ RUN apt-get update \
     && ./launch-linux.sh --help >/dev/null \
     && rm -rf /opt/swarmui/.git /opt/swarmui/dlbackend \
     && find /opt/comfyui-baked/custom_nodes -mindepth 1 -maxdepth 1 -type d \
-        ! -name 'ComfyUI-Manager' -exec rm -rf -- {} +
+        ! -name 'ComfyUI-Manager' -exec rm -rf -- {} + \
+    && python3.12 -m venv --system-site-packages /opt/runpod-swarm/venv-cu130 \
+    && /opt/runpod-swarm/venv-cu130/bin/python -m ensurepip >/dev/null \
+    && /opt/runpod-swarm/venv-cu130/bin/python -c \
+        'import torch; print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}")'
 
 COPY scripts/entrypoint.sh /usr/local/sbin/runpod-swarm-entrypoint
 COPY scripts/swarmctl /usr/local/lib/runpod-swarm/swarmctl
@@ -52,7 +56,14 @@ RUN chmod 755 \
         printf '#!/usr/bin/env bash\nexec /usr/local/lib/runpod-swarm/swarmctl %s "$@"\n' "$command" \
             > "/usr/local/bin/$name"; \
         chmod 755 "/usr/local/bin/$name"; \
-    done
+    done \
+    && test -x /opt/swarmui/src/bin/live_release/SwarmUI \
+    && test -f /opt/comfyui-baked/main.py \
+    && test -d /opt/swarmui/src/BuiltinExtensions/ComfyUIBackend/ExtraNodes \
+    && mkdir -p /root/swarm-private/logs /run/runpod-swarm \
+    && touch /run/runpod-swarm/htpasswd \
+    && nginx -t -c /opt/runpod-swarm/nginx.conf \
+    && rm -rf /root/swarm-private /run/runpod-swarm
 
 EXPOSE 7801
 

@@ -3,8 +3,8 @@ set -Eeuo pipefail
 
 WORKSPACE=/workspace
 SWARM_APP=/opt/swarmui
-COMFY_APP="$WORKSPACE/runpod-slim/ComfyUI"
-COMFY_PY="$COMFY_APP/.venv-cu130/bin/python"
+COMFY_APP=/opt/comfyui-baked
+COMFY_PY=/opt/runpod-swarm/venv-cu130/bin/python
 STATE="$WORKSPACE/state"
 REPOSITORY="$WORKSPACE/vault"
 PRIVATE=/root/swarm-private
@@ -47,36 +47,60 @@ ensure_repo() {
 ensure_private_tree() {
     mkdir -p \
         "$PRIVATE/models/checkpoints" \
+        "$PRIVATE/models/controlnet" \
         "$PRIVATE/models/diffusion_models" \
+        "$PRIVATE/models/embeddings" \
         "$PRIVATE/models/text_encoders" \
+        "$PRIVATE/models/upscale_models" \
         "$PRIVATE/models/vae" \
         "$PRIVATE/lora" \
         "$PRIVATE/input" \
         "$PRIVATE/output" \
         "$PRIVATE/temp" \
         "$PRIVATE/comfy-user" \
-        "$PRIVATE/swarm-data"
+        "$PRIVATE/swarm-data" \
+        "$PRIVATE/logs"
     chmod 700 "$PRIVATE"
 }
 
+migrate_legacy_logs() {
+    local path target
+    for path in \
+        "$STATE/comfy.log" \
+        "$STATE/swarm.log" \
+        "$STATE/proxy.log" \
+        "$STATE/proxy-error.log"; do
+        [[ -f "$path" ]] || continue
+        target="$PRIVATE/logs/legacy-$(basename "$path")"
+        if [[ -e "$target" ]]; then
+            target="${target}.$(date +%s)"
+        fi
+        log "Moving legacy service log into encrypted private storage: $(basename "$path")."
+        mv -- "$path" "$target"
+    done
+}
+
 prepare_comfy() {
-    mkdir -p "$WORKSPACE/runpod-slim"
-    if [[ ! -d "$COMFY_APP" ]]; then
-        log "Copying the ComfyUI application from the image to the network volume."
-        cp -a /opt/comfyui-baked "$COMFY_APP"
-    fi
+    [[ -f "$COMFY_APP/main.py" ]] || die "The image-provided ComfyUI application is missing."
+    [[ -x "$COMFY_PY" ]] || die "The image-provided ComfyUI Python environment is missing."
+}
 
-    # The official image includes these nodes. This build's policy keeps Manager only.
-    rm -rf \
-        "$COMFY_APP/custom_nodes/ComfyUI-KJNodes" \
-        "$COMFY_APP/custom_nodes/Civicomfy" \
-        "$COMFY_APP/custom_nodes/ComfyUI-RunpodDirect"
+prepare_swarm() {
+    local output_path="$SWARM_APP/Output"
+    [[ -x "$SWARM_APP/src/bin/live_release/SwarmUI" ]] \
+        || die "The image-provided SwarmUI binary is missing."
 
-    if [[ ! -x "$COMFY_PY" ]]; then
-        log "Creating the lightweight ComfyUI environment from image-provided packages."
-        python3.12 -m venv --system-site-packages "$COMFY_APP/.venv-cu130"
-        "$COMFY_PY" -m ensurepip >/dev/null
+    if [[ -L "$output_path" ]]; then
+        rm -- "$output_path"
+    elif [[ -d "$output_path" ]]; then
+        if find "$output_path" -mindepth 1 -print -quit | grep -q .; then
+            die "Unencrypted files exist at $output_path. Move them into $PRIVATE/output before starting."
+        fi
+        rmdir -- "$output_path"
+    elif [[ -e "$output_path" ]]; then
+        die "$output_path exists but is not a directory or symbolic link."
     fi
+    ln -s "$PRIVATE/output" "$output_path"
 }
 
 pid_is_ours() {
@@ -129,7 +153,7 @@ start_comfy() {
             --output-directory "$PRIVATE/output" \
             --temp-directory "$PRIVATE/temp" \
             --user-directory "$PRIVATE/comfy-user"
-    ) >>"$STATE/comfy.log" 2>&1 &
+    ) >>"$PRIVATE/logs/comfy.log" 2>&1 &
     record_pid comfy "$!"
 
     for _ in $(seq 1 60); do
@@ -137,7 +161,7 @@ start_comfy() {
             log "ComfyUI started privately on 127.0.0.1:8188."
             return
         fi
-        pid_is_ours comfy || die "ComfyUI exited during startup. Inspect $STATE/comfy.log."
+        pid_is_ours comfy || die "ComfyUI exited during startup. Inspect $PRIVATE/logs/comfy.log."
         sleep 1
     done
     stop_service comfy
@@ -149,20 +173,23 @@ start_swarm() {
         log "SwarmUI is already running with PID $(cat "$STATE/swarm.pid")."
         return
     fi
-    cd "$SWARM_APP"
-    nohup ./launch-linux.sh \
-        --launch_mode none \
-        --host 127.0.0.1 \
-        --port 7802 \
-        --data_dir "$PRIVATE/swarm-data" \
-        >>"$STATE/swarm.log" 2>&1 &
+    prepare_swarm
+    (
+        cd "$SWARM_APP"
+        export ASPNETCORE_ENVIRONMENT=Production
+        exec ./src/bin/live_release/SwarmUI \
+            --launch_mode none \
+            --host 127.0.0.1 \
+            --port 7802 \
+            --data_dir "$PRIVATE/swarm-data"
+    ) >>"$PRIVATE/logs/swarm.log" 2>&1 &
     record_pid swarm "$!"
     for _ in $(seq 1 60); do
         if curl -fsS http://127.0.0.1:7802/ >/dev/null 2>&1; then
             log "SwarmUI started privately on 127.0.0.1:7802."
             return
         fi
-        pid_is_ours swarm || die "SwarmUI exited during startup. Inspect $STATE/swarm.log."
+        pid_is_ours swarm || die "SwarmUI exited during startup. Inspect $PRIVATE/logs/swarm.log."
         sleep 1
     done
     stop_service swarm
@@ -183,7 +210,7 @@ start_proxy() {
     chmod 600 /run/runpod-swarm/htpasswd
     unset password_hash
 
-    nginx -c "$PROXY_CONFIG" -g 'daemon off;' >>"$STATE/proxy.log" 2>&1 &
+    nginx -c "$PROXY_CONFIG" -g 'daemon off;' >>"$PRIVATE/logs/proxy.log" 2>&1 &
     record_pid proxy "$!"
     sleep 1
     pid_is_ours proxy || die "The authenticated UI proxy failed to start."
@@ -197,6 +224,7 @@ start_proxy() {
 
 start_services() {
     ensure_private_tree
+    migrate_legacy_logs
     start_comfy
     start_swarm
     start_proxy
@@ -213,7 +241,7 @@ save_vault() {
     ensure_repo
     [[ -d "$PRIVATE" ]] || die "The private workspace is not unlocked."
     prompt_password
-    restic -r "$REPOSITORY" snapshots --latest 1 >/dev/null
+    restic -r "$REPOSITORY" snapshots --tag swarm-private --latest 1 >/dev/null
     log "Creating an encrypted private-workspace snapshot."
     (
         cd "$PRIVATE"
@@ -262,10 +290,10 @@ cmd_open() {
         die "$PRIVATE contains data but no vault marker. Move it aside manually before opening."
     fi
     prompt_password
-    restic -r "$REPOSITORY" snapshots --latest 1 >/dev/null
+    restic -r "$REPOSITORY" snapshots --tag swarm-private --latest 1 >/dev/null
     mkdir -p "$PRIVATE"
     log "Restoring the encrypted vault into temporary container storage."
-    if ! restic -r "$REPOSITORY" restore latest --target "$PRIVATE"; then
+    if ! restic -r "$REPOSITORY" restore latest --tag swarm-private --target "$PRIVATE"; then
         find "$PRIVATE" -xdev -type f -delete || true
         find "$PRIVATE" -xdev -depth -type d -empty -delete || true
         die "Vault restore failed."
