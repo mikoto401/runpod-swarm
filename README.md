@@ -7,10 +7,10 @@ only on the temporary Pod container disk while the vault is open.
 
 ## Image contents
 
-- Base: `runpod/comfyui:1.4.4-cuda13.0`
+- Base: `runpod/comfyui:1.4.4-cuda12.8`
 - SwarmUI pinned to commit `3bf165ea69c873227963073dffdb36c095063dc3`
 - .NET SDK/runtime 8.0.423
-- Image-local ComfyUI and CUDA 13 Python environment
+- Image-local ComfyUI and CUDA 12.8 Python environment
 - SwarmUI core ComfyUI nodes and the official ComfyUI Manager
 - Restic and the lifecycle/download commands
 - An ephemeral Basic Auth proxy in front of SwarmUI
@@ -21,7 +21,7 @@ data are copied into the image.
 ## Next image
 
 ```text
-ghcr.io/mikoto401/runpod-swarm:v1.0.2
+ghcr.io/mikoto401/runpod-swarm:v1.0.3
 ```
 
 This tag is created only after the source checks pass. The GHCR package is
@@ -60,7 +60,7 @@ delete that legacy copy until the new image passes its first real generation.
 
 ## RunPod template
 
-- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.2`
+- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.3`
 - Container disk: 50 GB
 - Persistent volume disk: 0 GB
 - HTTP ports: `7801`

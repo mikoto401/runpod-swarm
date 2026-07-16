@@ -4,7 +4,7 @@ set -Eeuo pipefail
 WORKSPACE=/workspace
 SWARM_APP=/opt/swarmui
 COMFY_APP=/opt/comfyui-baked
-COMFY_PY=/opt/runpod-swarm/venv-cu130/bin/python
+COMFY_PY=/opt/runpod-swarm/venv-cu128/bin/python
 STATE="$WORKSPACE/state"
 RUNTIME=/run/runpod-swarm
 REPOSITORY="$WORKSPACE/vault"

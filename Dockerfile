@@ -2,7 +2,7 @@
 
 FROM mcr.microsoft.com/dotnet/sdk:8.0.423-noble AS dotnet
 
-FROM runpod/comfyui:1.4.4-cuda13.0
+FROM runpod/comfyui:1.4.4-cuda12.8
 
 ARG SWARMUI_COMMIT=3bf165ea69c873227963073dffdb36c095063dc3
 
@@ -26,9 +26,9 @@ RUN apt-get update \
     && rm -rf /opt/swarmui/.git /opt/swarmui/dlbackend \
     && find /opt/comfyui-baked/custom_nodes -mindepth 1 -maxdepth 1 -type d \
         ! -name 'ComfyUI-Manager' -exec rm -rf -- {} + \
-    && python3.12 -m venv --system-site-packages /opt/runpod-swarm/venv-cu130 \
-    && /opt/runpod-swarm/venv-cu130/bin/python -m ensurepip >/dev/null \
-    && /opt/runpod-swarm/venv-cu130/bin/python -c \
+    && python3.12 -m venv --system-site-packages /opt/runpod-swarm/venv-cu128 \
+    && /opt/runpod-swarm/venv-cu128/bin/python -m ensurepip >/dev/null \
+    && /opt/runpod-swarm/venv-cu128/bin/python -c \
         'import torch; print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}")'
 
 COPY scripts/entrypoint.sh /usr/local/sbin/runpod-swarm-entrypoint

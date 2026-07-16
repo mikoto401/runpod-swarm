@@ -9,7 +9,7 @@ bash -n \
 python3 -m py_compile scripts/civdl
 python3 tests/test_civdl.py
 
-grep -q '^FROM runpod/comfyui:1\.4\.4-cuda13\.0$' Dockerfile
+grep -q '^FROM runpod/comfyui:1\.4\.4-cuda12\.8$' Dockerfile
 grep -q '^COMFY_APP=/opt/comfyui-baked$' scripts/swarmctl
 grep -q 'mountpoint -q /workspace' scripts/download-official-models
 grep -q 'os.path.ismount("/workspace")' scripts/civdl
