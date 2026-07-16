@@ -38,13 +38,13 @@ download \
 
 download \
   'https://huggingface.co/circlestone-labs/Anima/resolve/e26179e/split_files/text_encoders/qwen_3_06b_base.safetensors?download=true' \
-  "$BASE/text_encoders/qwen_3_06b_base.safetensors" \
+  "$BASE/text_encoders/qwen_3_600m.safetensors" \
   'cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba' \
   '1.19 GB'
 
 download \
   'https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/dfe60a0/split_files/vae/qwen_image_vae.safetensors?download=true' \
-  "$BASE/vae/qwen_image_vae.safetensors" \
+  "$BASE/vae/QwenImage/qwen_image_vae.safetensors" \
   'a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f' \
   '254 MB'
 

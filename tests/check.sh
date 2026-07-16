@@ -12,6 +12,16 @@ python3 tests/test_civdl.py
 grep -q '^FROM runpod/comfyui:1\.4\.4-cuda12\.8$' Dockerfile
 grep -q '^COMFY_APP=/opt/comfyui-baked$' scripts/swarmctl
 grep -q 'mountpoint -q /workspace' scripts/download-official-models
+grep -q '\$BASE/text_encoders/qwen_3_600m\.safetensors' scripts/download-official-models
+if grep -q '\$BASE/text_encoders/qwen_3_06b_base\.safetensors' scripts/download-official-models; then
+  printf 'Anima text encoder must use the workflow filename qwen_3_600m.safetensors.\n' >&2
+  exit 1
+fi
+grep -q '\$BASE/vae/QwenImage/qwen_image_vae\.safetensors' scripts/download-official-models
+if grep -q '\$BASE/vae/qwen_image_vae\.safetensors' scripts/download-official-models; then
+  printf 'Qwen Image VAE must use SwarmUI common-model path models/vae/QwenImage/.\n' >&2
+  exit 1
+fi
 grep -q '1627e4c11f877b56e9cc7b21358dcb663376cde5' scripts/download-official-models
 grep -q 'b641c9eb10b43f26538177aa8f0fef8b9fc2a153afd1431d0a062a84c49ce6d0' scripts/download-official-models
 grep -q '\$BASE/upscale_models/2x-AnimeSharpV4_Fast_RCAN_PU\.safetensors' scripts/download-official-models
