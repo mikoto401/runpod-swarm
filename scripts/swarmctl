@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-WORKSPACE=/workspace
-SWARM_APP=/opt/swarmui
-COMFY_APP=/opt/comfyui-baked
-COMFY_PY=/opt/runpod-swarm/venv-cu128/bin/python
-STATE="$WORKSPACE/state"
-RUNTIME=/run/runpod-swarm
-REPOSITORY="$WORKSPACE/vault"
-PRIVATE=/root/swarm-private
+WORKSPACE="${SWARM_WORKSPACE:-/workspace}"
+SWARM_APP="${SWARM_APP:-/opt/swarmui}"
+COMFY_APP="${COMFY_APP:-/opt/comfyui-baked}"
+COMFY_PY="${COMFY_PY:-/opt/runpod-swarm/venv-cu128/bin/python}"
+STATE="${SWARM_STATE:-$WORKSPACE/state}"
+RUNTIME="${SWARM_RUNTIME:-/run/runpod-swarm}"
+REPOSITORY="${SWARM_REPOSITORY:-$WORKSPACE/vault}"
+PRIVATE="${SWARM_PRIVATE:-/root/swarm-private}"
 LOG="$STATE/swarmctl.log"
 MODEL_CONFIG=/opt/runpod-swarm/extra_model_paths.yaml
 PROXY_CONFIG=/opt/runpod-swarm/nginx.conf
@@ -33,9 +33,13 @@ die() {
 
 prompt_password() {
     local prompt="${1:-Vault password: }"
-    [[ -r /dev/tty ]] || die "This command needs an interactive terminal."
-    IFS= read -r -s -p "$prompt" RESTIC_PASSWORD </dev/tty
-    printf '\n' >/dev/tty
+    if [[ "${SWARM_PASSWORD_STDIN:-}" == 1 ]]; then
+        IFS= read -r RESTIC_PASSWORD
+    else
+        [[ -r /dev/tty ]] || die "This command needs an interactive terminal."
+        IFS= read -r -s -p "$prompt" RESTIC_PASSWORD </dev/tty
+        printf '\n' >/dev/tty
+    fi
     [[ -n "$RESTIC_PASSWORD" ]] || die "The password cannot be empty."
     export RESTIC_PASSWORD
 }
@@ -264,6 +268,13 @@ stop_services() {
     stop_service comfy
 }
 
+cmd_stop() {
+    stop_services
+    if [[ -f "$PRIVATE/.vault-version" ]]; then
+        printf 'unlocked-stopped\n' >"$STATE/vault.status"
+    fi
+}
+
 save_vault() {
     ensure_repo
     [[ -d "$PRIVATE" ]] || die "The private workspace is not unlocked."
@@ -275,6 +286,7 @@ save_vault() {
         restic -r "$REPOSITORY" backup . \
             --tag swarm-private \
             --exclude "$PRIVATE/.cache" \
+            --exclude "$PRIVATE/output" \
             --exclude "$PRIVATE/temp"
     ) || return 1
     log "Checking encrypted repository metadata."
@@ -298,11 +310,15 @@ cmd_vault_init() {
     restic -r "$REPOSITORY" init
     ensure_private_tree
     printf 'Swarm private vault version 1\n' >"$PRIVATE/.vault-version"
-    (cd "$PRIVATE" && restic -r "$REPOSITORY" backup . --tag swarm-private --tag initial)
+    printf 'Outputs excluded from vault snapshots.\n' >"$PRIVATE/.outputs-excluded-v2"
+    (cd "$PRIVATE" && restic -r "$REPOSITORY" backup . \
+        --tag swarm-private --tag initial --tag outputs-excluded-v2 \
+        --exclude "$PRIVATE/output" --exclude "$PRIVATE/temp")
     restic -r "$REPOSITORY" check
     find "$PRIVATE" -xdev -type f -delete
     find "$PRIVATE" -xdev -depth -type d -empty -delete
     printf 'locked\n' >"$STATE/vault.status"
+    printf 'complete\n' >"$STATE/output-migration.status"
     log "Encrypted vault initialized and locked."
 }
 
@@ -334,12 +350,38 @@ cmd_open() {
     log "Vault unlocked. The password has been removed from the environment."
 }
 
-cmd_close() {
+finalize_close() {
+    local migration_required=0 migration_status
     [[ -d "$PRIVATE" ]] || die "The private workspace is already absent."
-    stop_services
+    if [[ -d "$PRIVATE/output" ]] && find "$PRIVATE/output" -mindepth 1 -print -quit | grep -q .; then
+        printf 'close-blocked-outputs\n' >"$STATE/vault.status"
+        die "Output files remain. Transfer and verify them before finalizing close."
+    fi
+    migration_status="$(cat "$STATE/output-migration.status" 2>/dev/null || true)"
+    if [[ ! -f "$PRIVATE/.outputs-excluded-v2" || "$migration_status" != complete ]]; then
+        migration_required=1
+        printf 'pending\n' >"$STATE/output-migration.status"
+        printf 'Outputs excluded from vault snapshots.\n' >"$PRIVATE/.outputs-excluded-v2"
+    fi
     if ! save_vault; then
         printf 'close-failed\n' >"$STATE/vault.status"
         die "Encrypted save failed. Plaintext was preserved at $PRIVATE for retry."
+    fi
+    if (( migration_required )); then
+        printf 'pruning-history\n' >"$STATE/output-migration.status"
+        log "Removing historical snapshots that may contain generated outputs."
+        if ! restic -r "$REPOSITORY" forget --tag swarm-private --keep-last 1 --prune; then
+            printf 'failed\n' >"$STATE/output-migration.status"
+            printf 'close-failed\n' >"$STATE/vault.status"
+            die "Historical output purge failed. Plaintext was preserved for retry."
+        fi
+        if ! restic -r "$REPOSITORY" check; then
+            printf 'failed\n' >"$STATE/output-migration.status"
+            printf 'close-failed\n' >"$STATE/vault.status"
+            die "Repository verification after historical purge failed. Plaintext was preserved."
+        fi
+        printf 'complete\n' >"$STATE/output-migration.status"
+        log "Historical snapshots were pruned; the current output-free snapshot was retained."
     fi
     forget_password
     log "Removing temporary plaintext from the container filesystem."
@@ -352,6 +394,16 @@ cmd_close() {
     printf 'safe-to-terminate\n' >"$STATE/vault.status"
     printf '\nSAFE TO TERMINATE POD\n'
     printf 'Cloud SSD deletion is practical deletion, not a forensic erasure guarantee.\n'
+}
+
+cmd_close() {
+    [[ -d "$PRIVATE" ]] || die "The private workspace is already absent."
+    stop_services
+    if [[ -d "$PRIVATE/output" ]] && find "$PRIVATE/output" -mindepth 1 -print -quit | grep -q .; then
+        printf 'close-blocked-outputs\n' >"$STATE/vault.status"
+        die "Outputs must be transferred through swarm-remote before the vault can close."
+    fi
+    finalize_close
 }
 
 cmd_status() {
@@ -390,6 +442,7 @@ Usage: swarmctl <command>
   open        Unlock the vault and start ComfyUI + SwarmUI
   save        Create and verify an encrypted snapshot
   close       Stop, save, verify, and delete temporary plaintext
+  close-finalize  Internal: save after verified output transfer
   status      Show vault and service status
   start       Start services when the vault is already unlocked
   stop        Stop services without locking
@@ -402,12 +455,13 @@ case "${1:-}" in
     open) cmd_open ;;
     save) save_vault ;;
     close) cmd_close ;;
+    close-finalize) finalize_close ;;
     status) cmd_status ;;
     start)
         [[ -f "$PRIVATE/.vault-version" ]] || die "The vault is locked. Run swarm-open."
         start_services
         ;;
-    stop) stop_services ;;
+    stop) cmd_stop ;;
     prune) cmd_prune ;;
     *) usage; exit 2 ;;
 esac

@@ -67,6 +67,16 @@ class SelectSingleCandidateTests(unittest.TestCase):
             civdl.select_single_candidate(files)
 
 
+class ModelTypeTests(unittest.TestCase):
+    def test_matching_civitai_types_are_accepted(self):
+        civdl.validate_model_type("lora", {"type": "LORA"})
+        civdl.validate_model_type("embedding", {"type": "TextualInversion"})
+        civdl.validate_model_type("diffusion-model", {"type": "Checkpoint"})
+
+    def test_mismatched_civitai_type_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            civdl.validate_model_type("vae", {"type": "LORA"})
+
 class MetadataTests(unittest.TestCase):
     def test_plain_text_removes_html(self):
         self.assertEqual(
@@ -117,6 +127,23 @@ class MetadataTests(unittest.TestCase):
         self.assertFalse(civdl.is_trusted_civitai_url("http://civitai.com/file"))
         self.assertFalse(civdl.is_trusted_civitai_url("https://civitai.com.example.org/file"))
 
+    def test_public_download_url_does_not_require_a_token(self):
+        url = "https://civitai.com/api/download/models/123"
+        self.assertEqual(civdl.civitai_download_url(url, ""), url)
+
+    def test_saved_token_is_added_only_to_a_trusted_civitai_url(self):
+        self.assertEqual(
+            civdl.civitai_download_url("https://civitai.com/api/download/models/123?type=Model", "secret value"),
+            "https://civitai.com/api/download/models/123?type=Model&token=secret+value",
+        )
+        with self.assertRaises(SystemExit):
+            civdl.civitai_download_url("https://example.com/model.safetensors", "secret")
+
+    def test_authentication_errors_distinguish_missing_and_rejected_keys(self):
+        self.assertEqual(civdl.civitai_auth_exit_code(401, False), civdl.AUTH_REQUIRED_EXIT)
+        self.assertEqual(civdl.civitai_auth_exit_code(403, True), civdl.AUTH_REJECTED_EXIT)
+        self.assertIsNone(civdl.civitai_auth_exit_code(500, False))
+
     def test_preview_magic(self):
         import tempfile
 
@@ -125,6 +152,26 @@ class MetadataTests(unittest.TestCase):
             path.write_bytes(b"\xff\xd8\xffjpeg")
             self.assertTrue(civdl.preview_matches_content_type(path, "image/jpeg"))
             self.assertFalse(civdl.preview_matches_content_type(path, "image/png"))
+
+    def test_asset_hash_cache_is_keyed_by_size_and_mtime(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            path = base / "models" / "model.safetensors"
+            path.parent.mkdir()
+            path.write_bytes(b"model")
+            original_bases = civdl.ASSET_BASES
+            civdl.ASSET_BASES = (base,)
+            try:
+                caches = {}
+                first = civdl.cached_asset_sha256(path, caches)
+                civdl.save_hash_caches(caches)
+                second = civdl.cached_asset_sha256(path, {})
+                self.assertEqual(first, second)
+                self.assertTrue((base / ".swarm-remote-hashes.json").is_file())
+            finally:
+                civdl.ASSET_BASES = original_bases
 
 
 if __name__ == "__main__":

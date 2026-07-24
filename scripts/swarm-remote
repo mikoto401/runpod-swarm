@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""Fixed, JSON-speaking remote control surface for the RunPod Swarm image."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import pathlib
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from typing import Any, NoReturn
+
+
+WORKSPACE = pathlib.Path(os.environ.get("SWARM_REMOTE_WORKSPACE", "/workspace"))
+PRIVATE = pathlib.Path(os.environ.get("SWARM_REMOTE_PRIVATE", "/root/swarm-private"))
+RUNTIME = pathlib.Path(os.environ.get("SWARM_REMOTE_RUNTIME", "/run/runpod-swarm/remote"))
+SERVICE_RUNTIME = pathlib.Path(os.environ.get("SWARM_REMOTE_SERVICE_RUNTIME", "/run/runpod-swarm"))
+STATE = WORKSPACE / "state"
+SWARMCTL = os.environ.get("SWARM_REMOTE_SWARMCTL", "/usr/local/lib/runpod-swarm/swarmctl")
+CIVDL = os.environ.get("SWARM_REMOTE_CIVDL", "/usr/local/bin/civdl")
+MAX_DOWNLOADS = 4
+JOB_DIR = RUNTIME / "jobs"
+TRANSFER_DIR = RUNTIME / "transfers"
+LOCK_FILE = RUNTIME / "state.lock"
+OUTPUT = PRIVATE / "output"
+
+ASSET_TYPES = (
+    "checkpoint",
+    "diffusion-model",
+    "lora",
+    "vae",
+    "embedding",
+    "controlnet",
+    "upscaler",
+)
+STORAGES = ("public", "private")
+TYPE_DIRS = {
+    "checkpoint": pathlib.Path("models/checkpoints"),
+    "diffusion-model": pathlib.Path("models/diffusion_models"),
+    "lora": pathlib.Path("lora"),
+    "vae": pathlib.Path("models/vae"),
+    "embedding": pathlib.Path("models/embeddings"),
+    "controlnet": pathlib.Path("models/controlnet"),
+    "upscaler": pathlib.Path("models/upscale_models"),
+}
+TYPE_SCOPES = {
+    "checkpoint": "model",
+    "diffusion-model": "diffusion-model",
+    "lora": "lora",
+    "vae": "vae",
+    "embedding": "embedding",
+    "controlnet": "controlnet",
+    "upscaler": "upscaler",
+}
+ACTIVE_STATES = {"queued", "downloading", "verifying", "installing"}
+VERSION_RE = re.compile(r"[?&]modelVersionId=(\d+)")
+
+
+class RemoteError(Exception):
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def emit(value: Any) -> None:
+    print(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def fail(code: str, message: str, *, retryable: bool = False) -> NoReturn:
+    raise RemoteError(code, message, retryable=retryable)
+
+
+def atomic_json(path: pathlib.Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    partial = path.with_name(f".{path.name}.{os.getpid()}.part")
+    partial.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    os.chmod(partial, 0o600)
+    os.replace(partial, path)
+
+
+def load_json(path: pathlib.Path, default: Any = None) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return default
+
+
+class locked:
+    def __enter__(self) -> None:
+        RUNTIME.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.handle = LOCK_FILE.open("a+")
+        os.chmod(LOCK_FILE, 0o600)
+        fcntl.flock(self.handle, fcntl.LOCK_EX)
+
+    def __exit__(self, *_args: object) -> None:
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        self.handle.close()
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def hash_cache_path(storage: str) -> pathlib.Path:
+    base = WORKSPACE / "public" if storage == "public" else PRIVATE
+    return base / ".swarm-remote-hashes.json"
+
+
+def cached_sha256(path: pathlib.Path, storage: str, cache: dict[str, Any]) -> tuple[str, bool]:
+    base = WORKSPACE / "public" if storage == "public" else PRIVATE
+    key = path.relative_to(base).as_posix()
+    info = path.stat()
+    cached = cache.get(key, {})
+    if (
+        isinstance(cached, dict)
+        and cached.get("sizeBytes") == info.st_size
+        and cached.get("mtimeNs") == info.st_mtime_ns
+        and re.fullmatch(r"[0-9a-f]{64}", str(cached.get("sha256") or ""))
+    ):
+        return str(cached["sha256"]), False
+    digest = sha256_file(path)
+    cache[key] = {"sizeBytes": info.st_size, "mtimeNs": info.st_mtime_ns, "sha256": digest}
+    return digest, True
+
+
+def target_root(storage: str, asset_type: str) -> pathlib.Path:
+    base = WORKSPACE / "public" if storage == "public" else PRIVATE
+    return base / TYPE_DIRS[asset_type]
+
+
+def validate_asset_type(value: str) -> str:
+    if value not in ASSET_TYPES:
+        fail("VALIDATION_ERROR", f"Unknown asset type: {value}")
+    return value
+
+
+def validate_storage(value: str) -> str:
+    if value not in STORAGES:
+        fail("VALIDATION_ERROR", f"Unknown storage class: {value}")
+    return value
+
+
+def private_is_open() -> bool:
+    return (PRIVATE / ".vault-version").is_file()
+
+
+def read_sidecar(path: pathlib.Path) -> dict[str, Any]:
+    value = load_json(path.with_suffix(".swarm.json"), {})
+    return value if isinstance(value, dict) else {}
+
+
+def sidecar_version(metadata: dict[str, Any]) -> str | None:
+    explicit = str(metadata.get("swarm_remote.model_version_id") or "").strip()
+    if explicit.isdigit():
+        return explicit
+    for key in ("modelspec.source", "modelspec.description"):
+        match = VERSION_RE.search(str(metadata.get(key) or ""))
+        if match:
+            return match.group(1)
+    return None
+
+
+def inventory(*, include_internal: bool = False) -> tuple[list[dict[str, Any]], bool]:
+    assets: list[dict[str, Any]] = []
+    complete = private_is_open()
+    seen_ids: set[str] = set()
+    for storage in STORAGES:
+        if storage == "private" and not complete:
+            continue
+        cache_file = hash_cache_path(storage)
+        cache = load_json(cache_file, {})
+        if not isinstance(cache, dict):
+            cache = {}
+        cache_changed = False
+        for asset_type in ASSET_TYPES:
+            root = target_root(storage, asset_type)
+            if not root.is_dir():
+                continue
+            for path in sorted(root.rglob("*.safetensors")):
+                try:
+                    mode = path.lstat().st_mode
+                except OSError:
+                    continue
+                if not stat.S_ISREG(mode) or path.is_symlink():
+                    continue
+                metadata = read_sidecar(path)
+                version_id = sidecar_version(metadata)
+                digest, changed = cached_sha256(path, storage, cache)
+                cache_changed = cache_changed or changed
+                asset_id = f"civitai:{version_id}" if version_id else f"sha256:{digest}"
+                if asset_id in seen_ids:
+                    asset_id = f"{asset_id}:{storage}:{asset_type}:{digest[:8]}"
+                seen_ids.add(asset_id)
+                item: dict[str, Any] = {
+                    "assetId": asset_id,
+                    "type": asset_type,
+                    "storage": storage,
+                    "modelVersionId": version_id,
+                    "title": metadata.get("modelspec.title") or path.stem,
+                    "versionName": metadata.get("swarm_remote.version_name"),
+                    "creator": metadata.get("modelspec.author"),
+                    "filename": path.name,
+                    "sizeBytes": path.stat().st_size,
+                    "sha256": digest,
+                    "installedAt": dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+                }
+                if include_internal:
+                    item["_path"] = str(path)
+                assets.append(item)
+        if cache_changed:
+            atomic_json(cache_file, cache)
+    return assets, complete
+
+
+def public_asset(asset: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in asset.items() if not key.startswith("_")}
+
+
+def active_close_session() -> dict[str, Any] | None:
+    for path in TRANSFER_DIR.glob("*.json"):
+        value = load_json(path, {})
+        if value.get("mode") == "close" and value.get("state") in {"prepared", "outputs-confirmed"}:
+            return value
+    return None
+
+
+def find_asset(asset_type: str, asset_id: str) -> dict[str, Any]:
+    matches = [
+        item for item in inventory(include_internal=True)[0]
+        if item["type"] == asset_type and item["assetId"] == asset_id
+    ]
+    if not matches:
+        fail("ASSET_NOT_FOUND", "Installed asset was not found")
+    if len(matches) != 1:
+        fail("OPERATION_CONFLICT", "Asset identifier is ambiguous; refresh inventory")
+    return matches[0]
+
+
+def remove_asset(asset_type: str, asset_id: str) -> dict[str, Any]:
+    if active_close_session():
+        fail("OPERATION_CONFLICT", "Assets cannot be removed while vault close is in progress")
+    asset = find_asset(validate_asset_type(asset_type), asset_id)
+    path = pathlib.Path(asset["_path"])
+    allowed_root = target_root(asset["storage"], asset_type).resolve()
+    try:
+        path.resolve().relative_to(allowed_root)
+    except ValueError:
+        fail("VALIDATION_ERROR", "Resolved asset path escaped its canonical model directory")
+    stem = path.with_suffix("")
+    companions = [
+        path,
+        path.with_suffix(".swarm.json"),
+        path.with_name(f".{path.name}.part"),
+        stem.with_name(stem.name + ".preview.jpg"),
+        stem.with_name(stem.name + ".preview.png"),
+        stem.with_name(stem.name + ".preview.webp"),
+    ]
+    for companion in companions:
+        if companion.is_symlink():
+            fail("VALIDATION_ERROR", "Refusing to remove an asset bundle containing a symbolic link")
+    path.unlink()
+    for companion in companions[1:]:
+        companion.unlink(missing_ok=True)
+    return public_asset(asset)
+
+
+def job_path(job_id: str) -> pathlib.Path:
+    if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
+        fail("VALIDATION_ERROR", "Invalid job ID")
+    return JOB_DIR / f"{job_id}.json"
+
+
+def progress_path(job_id: str) -> pathlib.Path:
+    return JOB_DIR / f"{job_id}.progress.json"
+
+
+def load_job(job_id: str) -> dict[str, Any]:
+    value = load_json(job_path(job_id))
+    if not isinstance(value, dict):
+        fail("JOB_NOT_FOUND", "Download job was not found")
+    return value
+
+
+def save_job(job: dict[str, Any]) -> None:
+    job["updatedAt"] = now()
+    atomic_json(job_path(job["id"]), job)
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        try:
+            if pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()[2] == "Z":
+                return False
+        except (OSError, IndexError):
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def merged_job(job: dict[str, Any]) -> dict[str, Any]:
+    result = dict(job)
+    result.pop("pid", None)
+    progress = load_json(progress_path(job["id"]), {})
+    if isinstance(progress, dict):
+        phase = progress.get("phase")
+        if job.get("state") in ACTIVE_STATES and phase in {"downloading", "verifying", "installing"}:
+            result["state"] = phase
+        for key in ("bytesReceived", "totalBytes", "speedBytesPerSecond"):
+            if key in progress:
+                result[key] = progress[key]
+    total = result.get("totalBytes")
+    received = result.get("bytesReceived") or 0
+    result["percent"] = round(received * 100 / total, 2) if total else None
+    return result
+
+
+def list_jobs() -> list[dict[str, Any]]:
+    JOB_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    jobs = [value for path in JOB_DIR.glob("*.json") if not path.name.endswith(".progress.json") if isinstance((value := load_json(path)), dict)]
+    jobs.sort(key=lambda item: item.get("createdAt", ""), reverse=True)
+    terminal_seen = 0
+    selected: list[dict[str, Any]] = []
+    for job in jobs:
+        if job.get("state") in ACTIVE_STATES and job.get("pid") and not pid_alive(job.get("pid")):
+            job["state"] = "failed"
+            job["error"] = "Download worker exited unexpectedly"
+            save_job(job)
+        if job.get("state") not in ACTIVE_STATES:
+            terminal_seen += 1
+            if terminal_seen > 50:
+                continue
+        selected.append(merged_job(job))
+    return selected
+
+
+def acquire_download_slot(job_id: str) -> bool:
+    while True:
+        with locked():
+            job = load_job(job_id)
+            if job.get("state") == "cancelled":
+                return False
+            active = 0
+            for other in list_jobs():
+                if other["id"] == job_id:
+                    continue
+                raw = load_json(job_path(other["id"]), {})
+                if raw.get("state") in {"downloading", "verifying", "installing"} and pid_alive(raw.get("pid")):
+                    active += 1
+            if active < MAX_DOWNLOADS:
+                job["state"] = "downloading"
+                save_job(job)
+                return True
+        time.sleep(0.5)
+
+
+def download_error(returncode: int) -> str | dict[str, Any]:
+    if returncode == 3:
+        return {
+            "error": "This Civitai asset requires an API key. Save one in Modelroom settings and retry.",
+            "code": "CIVITAI_TOKEN_REQUIRED",
+            "retryable": False,
+        }
+    if returncode == 4:
+        return {
+            "error": "Civitai rejected the saved API key or this account cannot access the asset.",
+            "code": "CIVITAI_TOKEN_REJECTED",
+            "retryable": False,
+        }
+    return "Download failed; inspect the Pod job log"
+
+
+def worker(job_id: str, token: str) -> NoReturn:
+    JOB_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_path = JOB_DIR / f"{job_id}.log"
+    with log_path.open("a", encoding="utf-8") as log:
+        os.dup2(log.fileno(), sys.stdout.fileno())
+        os.dup2(log.fileno(), sys.stderr.fileno())
+        if not acquire_download_slot(job_id):
+            os._exit(0)
+        job = load_job(job_id)
+        scope = f"{job['storage']}-{TYPE_SCOPES[job['type']]}"
+        command = [
+            CIVDL,
+            scope,
+            job["modelVersionId"],
+            "--token-stdin",
+            "--progress-file",
+            str(progress_path(job_id)),
+        ]
+        result = subprocess.run(command, input=token + "\n", text=True, stdout=log, stderr=subprocess.STDOUT)
+        token = ""
+        with locked():
+            current = load_job(job_id)
+            if current.get("state") == "cancelled":
+                os._exit(0)
+            if result.returncode == 0:
+                matches = [item for item in inventory()[0] if item.get("modelVersionId") == job["modelVersionId"]]
+                current["state"] = "completed"
+                current["assetId"] = matches[0]["assetId"] if matches else f"civitai:{job['modelVersionId']}"
+                current["error"] = None
+            else:
+                current["state"] = "failed"
+                current["error"] = download_error(result.returncode)
+            save_job(current)
+    os._exit(0)
+
+
+def read_secret(name: str, prompt: str) -> str:
+    if not sys.stdin.isatty():
+        try:
+            body = json.load(sys.stdin)
+        except json.JSONDecodeError:
+            fail("VALIDATION_ERROR", "Expected a JSON request on stdin")
+        value = str(body.get(name) or "") if isinstance(body, dict) else ""
+    else:
+        value = getpass.getpass(prompt)
+    if not value:
+        fail("VALIDATION_ERROR", f"{name} cannot be empty")
+    return value
+
+
+def read_optional_secret(name: str) -> str:
+    if sys.stdin.isatty():
+        return ""
+    try:
+        body = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        fail("VALIDATION_ERROR", "Expected a JSON request on stdin")
+    return str(body.get(name) or "") if isinstance(body, dict) else ""
+
+
+def start_download(asset_type: str, storage: str, version_id: str) -> dict[str, Any]:
+    if active_close_session():
+        fail("OPERATION_CONFLICT", "Downloads cannot start while vault close is in progress")
+    validate_asset_type(asset_type)
+    validate_storage(storage)
+    if not version_id.isdigit() or int(version_id) <= 0:
+        fail("VALIDATION_ERROR", "Model version ID must be a positive integer")
+    if storage == "private" and not private_is_open():
+        fail("VAULT_LOCKED", "The private vault is locked")
+    existing = next((item for item in inventory()[0] if item.get("modelVersionId") == version_id), None)
+    job_id = str(uuid.uuid4())
+    job = {
+        "id": job_id,
+        "type": asset_type,
+        "storage": storage,
+        "modelVersionId": version_id,
+        "state": "completed" if existing else "queued",
+        "bytesReceived": existing["sizeBytes"] if existing else 0,
+        "totalBytes": existing["sizeBytes"] if existing else None,
+        "speedBytesPerSecond": None,
+        "assetId": existing["assetId"] if existing else None,
+        "error": None,
+        "createdAt": now(),
+        "updatedAt": now(),
+        "pid": None,
+    }
+    if existing:
+        save_job(job)
+        return merged_job(job)
+    token = read_optional_secret("civitaiToken")
+    save_job(job)
+    ready_read, ready_write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        os.close(ready_write)
+        os.read(ready_read, 1)
+        os.close(ready_read)
+        worker(job_id, token)
+    os.close(ready_read)
+    token = ""
+    job["pid"] = pid
+    save_job(job)
+    os.write(ready_write, b"1")
+    os.close(ready_write)
+    return merged_job(job)
+
+
+def safe_partial_from_progress(job_id: str) -> pathlib.Path | None:
+    progress = load_json(progress_path(job_id), {})
+    raw = str(progress.get("partialPath") or "") if isinstance(progress, dict) else ""
+    if not raw:
+        return None
+    path = pathlib.Path(raw)
+    for storage in STORAGES:
+        for asset_type in ASSET_TYPES:
+            try:
+                path.resolve().relative_to(target_root(storage, asset_type).resolve())
+                return path
+            except ValueError:
+                continue
+    return None
+
+
+def cancel_job(job_id: str) -> dict[str, Any]:
+    with locked():
+        job = load_job(job_id)
+        if job.get("state") not in ACTIVE_STATES:
+            return merged_job(job)
+        pid = job.get("pid")
+        if pid_alive(pid):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    for _ in range(50):
+        if not pid_alive(pid):
+            break
+        time.sleep(0.1)
+    if pid_alive(pid):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for _ in range(20):
+        if not pid_alive(pid):
+            break
+        time.sleep(0.1)
+    if pid_alive(pid):
+        fail("OPERATION_CONFLICT", "Download process could not be stopped", retryable=True)
+    with locked():
+        job = load_job(job_id)
+        job["state"] = "cancelled"
+        job["error"] = None
+        save_job(job)
+    partial = safe_partial_from_progress(job_id)
+    if partial is not None:
+        partial.unlink(missing_ok=True)
+    return merged_job(job)
+
+
+def cancel_all_jobs() -> None:
+    for job in list_jobs():
+        if job.get("state") in ACTIVE_STATES:
+            cancel_job(job["id"])
+
+
+def scan_output_stats() -> dict[str, tuple[int, int]]:
+    values: dict[str, tuple[int, int]] = {}
+    if not OUTPUT.is_dir():
+        return values
+    for root, dirs, files in os.walk(OUTPUT, followlinks=False):
+        root_path = pathlib.Path(root)
+        dirs[:] = [name for name in dirs if not (root_path / name).is_symlink()]
+        for name in files:
+            path = root_path / name
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and not path.is_symlink():
+                values[path.relative_to(OUTPUT).as_posix()] = (info.st_size, info.st_mtime_ns)
+    return values
+
+
+def unsafe_output_entries() -> int:
+    count = 0
+    if not OUTPUT.is_dir():
+        return count
+    for root, dirs, files in os.walk(OUTPUT, followlinks=False):
+        root_path = pathlib.Path(root)
+        linked_dirs = [name for name in dirs if (root_path / name).is_symlink()]
+        count += len(linked_dirs)
+        dirs[:] = [name for name in dirs if name not in linked_dirs]
+        for name in files:
+            path = root_path / name
+            try:
+                mode = path.lstat().st_mode
+            except OSError:
+                count += 1
+                continue
+            if path.is_symlink() or not stat.S_ISREG(mode):
+                count += 1
+    return count
+
+
+def manifest_for_output(*, require_all: bool) -> tuple[list[dict[str, Any]], int]:
+    first = scan_output_stats()
+    if not require_all:
+        time.sleep(float(os.environ.get("SWARM_REMOTE_STABLE_SECONDS", "2")))
+    second = scan_output_stats()
+    candidates = second if require_all else {key: value for key, value in second.items() if first.get(key) == value}
+    manifest: list[dict[str, Any]] = []
+    for relative, before in sorted(candidates.items()):
+        path = OUTPUT / pathlib.PurePosixPath(relative)
+        digest = sha256_file(path)
+        try:
+            after = path.lstat()
+        except OSError:
+            continue
+        if path.is_symlink() or not stat.S_ISREG(after.st_mode):
+            continue
+        if (after.st_size, after.st_mtime_ns) != before:
+            continue
+        manifest.append({
+            "path": relative,
+            "sftpPath": str(path),
+            "sizeBytes": after.st_size,
+            "sha256": digest,
+        })
+    return manifest, len(second) - len(manifest) + unsafe_output_entries()
+
+
+def manifest_digest(manifest: list[dict[str, Any]]) -> str:
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def run_swarmctl(command: str, password: str | None = None) -> str:
+    environment = os.environ.copy()
+    input_value = None
+    if password is not None:
+        environment["SWARM_PASSWORD_STDIN"] = "1"
+        input_value = password + "\n"
+    result = subprocess.run(
+        [SWARMCTL, command],
+        input=input_value,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode:
+        code = "INVALID_VAULT_PASSWORD" if "wrong password" in output.lower() else "VAULT_SAVE_FAILED"
+        fail(code, output or f"swarmctl {command} failed", retryable=True)
+    return output
+
+
+def prepare_transfer(mode: str) -> dict[str, Any]:
+    if mode not in {"manual", "close"}:
+        fail("VALIDATION_ERROR", "Unknown transfer mode")
+    if not private_is_open():
+        fail("VAULT_LOCKED", "The private vault is locked")
+    TRANSFER_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for path in TRANSFER_DIR.glob("*.json"):
+        existing = load_json(path, {})
+        if existing.get("state") not in {"prepared", "outputs-confirmed"}:
+            continue
+        if existing.get("mode") == mode:
+            response = {key: value for key, value in existing.items() if key != "state"}
+            response["outputsConfirmed"] = existing.get("state") == "outputs-confirmed"
+            return response
+        if mode == "close" and existing.get("mode") == "manual":
+            existing["state"] = "superseded"
+            existing["supersededAt"] = now()
+            atomic_json(path, existing)
+            continue
+        fail("OPERATION_CONFLICT", "Another output transfer is already prepared")
+    if mode == "close":
+        cancel_all_jobs()
+        run_swarmctl("stop")
+    manifest, skipped = manifest_for_output(require_all=mode == "close")
+    if mode == "close" and skipped:
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (STATE / "vault.status").write_text("close-blocked-outputs\n", encoding="utf-8")
+        fail("OUTPUT_TRANSFER_FAILED", "Output contains files that could not be safely manifested")
+    transfer_id = str(uuid.uuid4())
+    session = {
+        "id": transfer_id,
+        "mode": mode,
+        "state": "prepared",
+        "manifest": manifest,
+        "manifestSha256": manifest_digest(manifest),
+        "skippedFiles": skipped,
+        "createdAt": now(),
+    }
+    atomic_json(TRANSFER_DIR / f"{transfer_id}.json", session)
+    if mode == "close":
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (STATE / "vault.status").write_text("close-awaiting-output\n", encoding="utf-8")
+    response = {key: value for key, value in session.items() if key != "state"}
+    response["outputsConfirmed"] = False
+    return response
+
+
+def transfer_session(transfer_id: str) -> tuple[pathlib.Path, dict[str, Any]]:
+    if not re.fullmatch(r"[0-9a-f-]{36}", transfer_id):
+        fail("VALIDATION_ERROR", "Invalid transfer ID")
+    path = TRANSFER_DIR / f"{transfer_id}.json"
+    value = load_json(path)
+    if not isinstance(value, dict):
+        fail("OUTPUT_TRANSFER_FAILED", "Transfer session was not found", retryable=True)
+    return path, value
+
+
+def remove_empty_output_dirs() -> None:
+    if not OUTPUT.is_dir():
+        return
+    for root, dirs, _files in os.walk(OUTPUT, topdown=False, followlinks=False):
+        for name in dirs:
+            path = pathlib.Path(root) / name
+            if not path.is_symlink():
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+
+
+def commit_transfer(transfer_id: str, expected_manifest: str, *, password: str | None = None) -> dict[str, Any]:
+    session_path, session = transfer_session(transfer_id)
+    outputs_already_confirmed = session.get("state") == "outputs-confirmed" and session.get("mode") == "close"
+    if session.get("state") != "prepared" and not outputs_already_confirmed:
+        fail("OPERATION_CONFLICT", "Transfer session is not awaiting confirmation")
+    if expected_manifest != session.get("manifestSha256"):
+        fail("OUTPUT_TRANSFER_FAILED", "Manifest confirmation did not match", retryable=True)
+    deleted = 0
+    if not outputs_already_confirmed:
+        for item in session["manifest"]:
+            path = OUTPUT / pathlib.PurePosixPath(item["path"])
+            try:
+                path.resolve().relative_to(OUTPUT.resolve())
+            except ValueError:
+                fail("OUTPUT_TRANSFER_FAILED", "Manifest path escaped the output directory")
+            if not path.exists():
+                continue
+            info = path.lstat()
+            if path.is_symlink() or not stat.S_ISREG(info.st_mode):
+                fail("OUTPUT_TRANSFER_FAILED", f"Output changed type before confirmation: {item['path']}")
+            if info.st_size != item["sizeBytes"] or sha256_file(path) != item["sha256"]:
+                if session["mode"] == "manual":
+                    continue
+                fail("OUTPUT_TRANSFER_FAILED", f"Output changed before close confirmation: {item['path']}", retryable=True)
+            path.unlink()
+            deleted += 1
+        remove_empty_output_dirs()
+    result: dict[str, Any] = {"transferId": transfer_id, "deletedFiles": deleted}
+    if session["mode"] == "close":
+        remaining = list(OUTPUT.iterdir()) if OUTPUT.is_dir() else []
+        if remaining:
+            fail("OUTPUT_TRANSFER_FAILED", "Remote output directory is not empty after confirmation", retryable=True)
+        if password is None:
+            fail("VALIDATION_ERROR", "Vault password is required to finish close")
+        session["state"] = "outputs-confirmed"
+        session["outputsConfirmedAt"] = session.get("outputsConfirmedAt") or now()
+        atomic_json(session_path, session)
+        result["swarmctl"] = run_swarmctl("close-finalize", password)
+        result["safeToTerminate"] = True
+    session["state"] = "committed"
+    session["committedAt"] = now()
+    atomic_json(session_path, session)
+    return result
+
+
+def vault_state() -> str:
+    value = (STATE / "vault.status")
+    try:
+        return value.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "uninitialized"
+
+
+def service_running(service: str) -> bool:
+    try:
+        pid = int((SERVICE_RUNTIME / f"{service}.pid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if not pid_alive(pid):
+        return False
+    expected = {"comfy": b"main.py", "swarm": b"SwarmUI", "proxy": b"nginx"}[service]
+    try:
+        return expected in pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
+def status() -> dict[str, Any]:
+    jobs = list_jobs()
+    active = sum(job["state"] in {"downloading", "verifying", "installing"} for job in jobs)
+    queued = sum(job["state"] == "queued" for job in jobs)
+    files = scan_output_stats()
+    state = vault_state()
+    migration_file = STATE / "output-migration.status"
+    try:
+        migration = migration_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        migration = "complete" if (PRIVATE / ".outputs-excluded-v2").exists() else "pending"
+    services = {name: "running" if service_running(name) else "stopped" for name in ("comfy", "swarm", "proxy")}
+    prepared_close = active_close_session()
+    return {
+        "vault": {"state": state, "migration": migration},
+        "stack": {"state": "running" if all(value == "running" for value in services.values()) else "stopped", **services},
+        "downloads": {"active": active, "queued": queued, "maximumActive": MAX_DOWNLOADS},
+        "outputs": {"files": len(files), "totalBytes": sum(value[0] for value in files.values())},
+        "close": {
+            "state": "awaiting-finalize" if prepared_close and prepared_close.get("state") == "outputs-confirmed" else "awaiting-transfer" if prepared_close else "idle",
+            "phase": "finalizing-vault" if prepared_close and prepared_close.get("state") == "outputs-confirmed" else "transferring-outputs" if prepared_close else None,
+            "error": None,
+        },
+        "safeToTerminate": state == "safe-to-terminate",
+    }
+
+
+def parse_proxy_credentials(output: str) -> dict[str, str] | None:
+    values: dict[str, str] = {}
+    for key, target in (("URL:", "url"), ("Username:", "username"), ("Password:", "password")):
+        match = re.search(rf"^\s*{re.escape(key)}\s*(.+)$", output, re.MULTILINE)
+        if match:
+            values[target] = match.group(1).strip()
+    return values if len(values) == 3 else None
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(prog="swarm-remote")
+    commands = result.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    download = commands.add_parser("download")
+    download.add_argument("type")
+    download.add_argument("storage")
+    download.add_argument("version_id")
+    commands.add_parser("downloads")
+    cancel = commands.add_parser("cancel")
+    cancel.add_argument("job_id")
+    listing = commands.add_parser("list")
+    listing.add_argument("type", nargs="?")
+    listing.add_argument("--storage", choices=STORAGES)
+    remove = commands.add_parser("remove")
+    remove.add_argument("type")
+    remove.add_argument("asset_id")
+    vault = commands.add_parser("vault")
+    vault.add_argument("action", choices=("open", "close"))
+    swarm = commands.add_parser("swarm")
+    swarm.add_argument("action", choices=("start", "stop"))
+    outputs = commands.add_parser("outputs")
+    outputs.add_argument("action", choices=("prepare", "commit"))
+    outputs.add_argument("transfer_id", nargs="?")
+    outputs.add_argument("manifest_sha256", nargs="?")
+    close = commands.add_parser("close")
+    close.add_argument("action", choices=("prepare", "commit"))
+    close.add_argument("transfer_id", nargs="?")
+    close.add_argument("manifest_sha256", nargs="?")
+    return result
+
+
+def dispatch(args: argparse.Namespace) -> Any:
+    if args.command == "status":
+        return status()
+    if args.command == "download":
+        return {"job": start_download(args.type, args.storage, args.version_id)}
+    if args.command == "downloads":
+        return {"jobs": list_jobs(), "maximumActive": MAX_DOWNLOADS}
+    if args.command == "cancel":
+        return {"job": cancel_job(args.job_id)}
+    if args.command == "list":
+        if args.type:
+            validate_asset_type(args.type)
+        assets, complete = inventory()
+        assets = [item for item in assets if (not args.type or item["type"] == args.type) and (not args.storage or item["storage"] == args.storage)]
+        return {"completeInventory": complete, "assets": assets}
+    if args.command == "remove":
+        return {"removed": remove_asset(args.type, args.asset_id)}
+    if args.command == "vault":
+        if args.action == "close":
+            return prepare_transfer("close")
+        if active_close_session():
+            fail("OPERATION_CONFLICT", "Vault close must finish before reopening services")
+        password = read_secret("password", "Vault password: ")
+        output = run_swarmctl("open", password)
+        password = ""
+        return {"status": status(), "swarmAccess": parse_proxy_credentials(output)}
+    if args.command == "swarm":
+        if args.action == "start" and active_close_session():
+            fail("OPERATION_CONFLICT", "Vault close must finish before starting services")
+        output = run_swarmctl(args.action)
+        return {"status": status(), "swarmAccess": parse_proxy_credentials(output)}
+    if args.command == "outputs":
+        if args.action == "prepare":
+            return prepare_transfer("manual")
+        if not args.transfer_id or not args.manifest_sha256:
+            fail("VALIDATION_ERROR", "outputs commit requires transfer ID and manifest SHA-256")
+        return commit_transfer(args.transfer_id, args.manifest_sha256)
+    if args.command == "close":
+        if args.action == "prepare":
+            return prepare_transfer("close")
+        if not args.transfer_id or not args.manifest_sha256:
+            fail("VALIDATION_ERROR", "close commit requires transfer ID and manifest SHA-256")
+        password = read_secret("password", "Vault password: ")
+        result = commit_transfer(args.transfer_id, args.manifest_sha256, password=password)
+        password = ""
+        return result
+    fail("VALIDATION_ERROR", "Unknown command")
+
+
+def main() -> None:
+    try:
+        emit(dispatch(parser().parse_args()))
+    except RemoteError as error:
+        emit({"error": str(error), "code": error.code, "retryable": error.retryable})
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

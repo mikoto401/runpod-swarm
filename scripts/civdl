@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import hashlib
 import html
 import json
 import os
 import pathlib
 import shutil
+import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,12 +21,14 @@ from typing import NoReturn
 
 TARGETS = {
     "public-model": pathlib.Path("/workspace/public/models/checkpoints"),
+    "public-diffusion-model": pathlib.Path("/workspace/public/models/diffusion_models"),
     "public-lora": pathlib.Path("/workspace/public/lora"),
     "public-vae": pathlib.Path("/workspace/public/models/vae"),
     "public-embedding": pathlib.Path("/workspace/public/models/embeddings"),
     "public-controlnet": pathlib.Path("/workspace/public/models/controlnet"),
     "public-upscaler": pathlib.Path("/workspace/public/models/upscale_models"),
     "private-model": pathlib.Path("/root/swarm-private/models/checkpoints"),
+    "private-diffusion-model": pathlib.Path("/root/swarm-private/models/diffusion_models"),
     "private-lora": pathlib.Path("/root/swarm-private/lora"),
     "private-vae": pathlib.Path("/root/swarm-private/models/vae"),
     "private-embedding": pathlib.Path("/root/swarm-private/models/embeddings"),
@@ -33,7 +36,29 @@ TARGETS = {
     "private-upscaler": pathlib.Path("/root/swarm-private/models/upscale_models"),
 }
 
+SCOPE_TYPES = {
+    "model": "checkpoint",
+    "diffusion-model": "diffusion-model",
+    "lora": "lora",
+    "vae": "vae",
+    "embedding": "embedding",
+    "controlnet": "controlnet",
+    "upscaler": "upscaler",
+}
+
+ALLOWED_CIVITAI_TYPES = {
+    "checkpoint": {"checkpoint"},
+    "diffusion-model": {"checkpoint"},
+    "lora": {"lora", "locon"},
+    "vae": {"vae"},
+    "embedding": {"textualinversion"},
+    "controlnet": {"controlnet", "t2iadapter", "ipadapter"},
+    "upscaler": {"upscaler"},
+}
+
 USER_AGENT = "swarm-civdl/2"
+AUTH_REQUIRED_EXIT = 3
+AUTH_REJECTED_EXIT = 4
 MAX_PREVIEW_BYTES = 20 * 1024 * 1024
 MAX_DESCRIPTION_CHARS = 50_000
 PREVIEW_CONTENT_TYPES = {
@@ -42,6 +67,7 @@ PREVIEW_CONTENT_TYPES = {
     "image/webp": ".preview.webp",
 }
 PREVIEW_SUFFIXES = tuple(PREVIEW_CONTENT_TYPES.values())
+ASSET_BASES = (pathlib.Path("/workspace/public"), pathlib.Path("/root/swarm-private"))
 
 
 class TextExtractor(HTMLParser):
@@ -86,6 +112,26 @@ def fail(message: str) -> NoReturn:
     raise SystemExit(f"ERROR: {message}")
 
 
+def fail_with_code(message: str, code: int) -> NoReturn:
+    print(f"ERROR: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def civitai_download_url(url: str, token: str) -> str:
+    if not is_trusted_civitai_url(url):
+        fail(f"refusing untrusted Civitai download URL: {url}")
+    if not token:
+        return url
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}{urllib.parse.urlencode({'token': token})}"
+
+
+def civitai_auth_exit_code(status: int, authenticated: bool) -> int | None:
+    if status not in {401, 403}:
+        return None
+    return AUTH_REJECTED_EXIT if authenticated else AUTH_REQUIRED_EXIT
+
+
 def request_json(url: str) -> dict:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=30) as response:
@@ -98,6 +144,75 @@ def sha256(path: pathlib.Path) -> str:
         for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def asset_base(path: pathlib.Path) -> pathlib.Path | None:
+    resolved = path.resolve()
+    for base in ASSET_BASES:
+        try:
+            resolved.relative_to(base)
+            return base
+        except ValueError:
+            continue
+    return None
+
+
+def cached_asset_sha256(path: pathlib.Path, caches: dict[pathlib.Path, dict]) -> str:
+    base = asset_base(path)
+    if base is None:
+        return sha256(path)
+    cache_path = base / ".swarm-remote-hashes.json"
+    if cache_path not in caches:
+        try:
+            value = json.loads(cache_path.read_text(encoding="utf-8"))
+            caches[cache_path] = value if isinstance(value, dict) else {}
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            caches[cache_path] = {}
+    cache = caches[cache_path]
+    key = path.resolve().relative_to(base).as_posix()
+    info = path.stat()
+    entry = cache.get(key, {})
+    if (
+        isinstance(entry, dict)
+        and entry.get("sizeBytes") == info.st_size
+        and entry.get("mtimeNs") == info.st_mtime_ns
+        and len(str(entry.get("sha256") or "")) == 64
+    ):
+        return str(entry["sha256"])
+    digest = sha256(path)
+    cache[key] = {"sizeBytes": info.st_size, "mtimeNs": info.st_mtime_ns, "sha256": digest}
+    return digest
+
+
+def save_hash_caches(caches: dict[pathlib.Path, dict]) -> None:
+    for path, value in caches.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(f".{path.name}.{os.getpid()}.part")
+        partial.write_text(json.dumps(value, separators=(",", ":")) + "\n", encoding="utf-8")
+        os.replace(partial, path)
+
+
+def write_progress(path: pathlib.Path | None, **values: object) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    current: dict[str, object] = {}
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    previous_bytes = current.get("bytesReceived")
+    previous_time = current.get("updatedEpoch")
+    current.update(values)
+    current_time = time.time()
+    if isinstance(previous_bytes, int) and isinstance(previous_time, (int, float)) and isinstance(current.get("bytesReceived"), int):
+        elapsed = current_time - previous_time
+        if elapsed > 0:
+            current["speedBytesPerSecond"] = max(0, int((current["bytesReceived"] - previous_bytes) / elapsed))
+    current["updatedEpoch"] = current_time
+    partial = path.with_name(f".{path.name}.part")
+    partial.write_text(json.dumps(current, separators=(",", ":")) + "\n", encoding="utf-8")
+    os.replace(partial, path)
 
 
 def verify_and_install(partial: pathlib.Path, destination: pathlib.Path, expected: str) -> bool:
@@ -121,6 +236,37 @@ def is_safe_file(item: dict) -> bool:
     )
 
 
+def existing_verified_asset(expected: str, version_id: int) -> pathlib.Path | None:
+    """Find an already installed matching version or SHA across all model roots."""
+    seen_roots: set[pathlib.Path] = set()
+    caches: dict[pathlib.Path, dict] = {}
+    for root in TARGETS.values():
+        if root in seen_roots or not root.is_dir():
+            continue
+        seen_roots.add(root)
+        for path in root.rglob("*.safetensors"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            sidecar = path.with_suffix(".swarm.json")
+            metadata: dict = {}
+            try:
+                metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                pass
+            recorded_version = str(metadata.get("swarm_remote.model_version_id") or "")
+            recorded_hash = str(metadata.get("swarm_remote.sha256") or "").lower()
+            source_text = " ".join(str(metadata.get(key) or "") for key in ("modelspec.source", "modelspec.description"))
+            version_match = recorded_version == str(version_id) or f"modelVersionId={version_id}" in source_text
+            if (recorded_hash == expected or version_match) and cached_asset_sha256(path, caches) == expected:
+                save_hash_caches(caches)
+                return path
+            if not recorded_hash and not version_match and cached_asset_sha256(path, caches) == expected:
+                save_hash_caches(caches)
+                return path
+    save_hash_caches(caches)
+    return None
+
+
 def select_single_candidate(safe_files: list) -> dict:
     primary = [item for item in safe_files if item.get("primary")]
     candidates = primary or safe_files
@@ -128,6 +274,13 @@ def select_single_candidate(safe_files: list) -> dict:
         names = ", ".join(item.get("name", "unnamed") for item in candidates)
         fail(f"multiple acceptable files require explicit review: {names}")
     return candidates[0]
+
+
+def validate_model_type(asset_type: str, model: dict) -> None:
+    actual = str(model.get("type") or "").strip().lower()
+    if actual not in ALLOWED_CIVITAI_TYPES[asset_type]:
+        shown = model.get("type") or "unknown"
+        fail(f"Civitai model type {shown!r} is not valid for requested type {asset_type!r}")
 
 
 def build_swarm_metadata(
@@ -252,16 +405,33 @@ def download_preview(destination: pathlib.Path, version: dict) -> None:
 
 
 def install_swarm_metadata(
-    destination: pathlib.Path, version: dict, version_id: int
+    destination: pathlib.Path,
+    version: dict,
+    version_id: int,
+    *,
+    asset_type: str | None = None,
+    storage: str | None = None,
+    expected_sha: str | None = None,
+    model: dict | None = None,
 ) -> None:
-    model: dict = {}
+    model = model or {}
     model_id = version.get("modelId")
-    if model_id:
+    if model_id and not model:
         try:
             model = request_json(f"https://civitai.com/api/v1/models/{int(model_id)}")
         except (ValueError, urllib.error.HTTPError, urllib.error.URLError) as exc:
             print(f"WARNING: Could not fetch optional model description: {exc}")
     metadata = build_swarm_metadata(version, model, version_id, destination.stem)
+    metadata["swarm_remote.asset_id"] = f"civitai:{version_id}"
+    metadata["swarm_remote.model_version_id"] = str(version_id)
+    if version.get("name"):
+        metadata["swarm_remote.version_name"] = str(version["name"])
+    if asset_type:
+        metadata["swarm_remote.type"] = asset_type
+    if storage:
+        metadata["swarm_remote.storage"] = storage
+    if expected_sha:
+        metadata["swarm_remote.sha256"] = expected_sha
     write_sidecar(destination, metadata)
     download_preview(destination, version)
 
@@ -272,7 +442,13 @@ def main() -> None:
     )
     parser.add_argument("scope", choices=TARGETS)
     parser.add_argument("version_id", type=int)
+    parser.add_argument("--token-stdin", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--progress-file", type=pathlib.Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    progress_file = args.progress_file
+    storage, scope_kind = args.scope.split("-", 1)
+    asset_type = SCOPE_TYPES[scope_kind]
+    write_progress(progress_file, phase="preparing", bytesReceived=0, totalBytes=None)
 
     if not os.path.ismount("/workspace"):
         fail(
@@ -297,6 +473,15 @@ def main() -> None:
     if not safe_files:
         fail("no SafeTensor with successful pickle and virus scans was found")
     item = select_single_candidate(safe_files)
+    model: dict = {}
+    model_id = metadata.get("modelId")
+    if not model_id:
+        fail("Civitai metadata did not provide a model ID for type validation")
+    try:
+        model = request_json(f"https://civitai.com/api/v1/models/{int(model_id)}")
+    except (ValueError, urllib.error.HTTPError, urllib.error.URLError) as exc:
+        fail(f"could not validate the Civitai model type: {exc}")
+    validate_model_type(asset_type, model)
     name = pathlib.Path(item["name"]).name
     expected = str((item.get("hashes") or {}).get("SHA256", "")).lower()
     if len(expected) != 64:
@@ -305,9 +490,44 @@ def main() -> None:
     target.mkdir(parents=True, exist_ok=True)
     destination = target / name
     partial = target / f".{name}.part"
+    write_progress(
+        progress_file,
+        phase="preparing",
+        filename=name,
+        destination=str(destination),
+        partialPath=str(partial),
+        sha256=expected,
+    )
+    existing = existing_verified_asset(expected, args.version_id)
+    if existing is not None and existing != destination:
+        print(f"Already verified elsewhere; duplicate not installed: {existing}")
+        install_swarm_metadata(
+            existing,
+            metadata,
+            args.version_id,
+            expected_sha=expected,
+            model=model,
+        )
+        write_progress(
+            progress_file,
+            phase="completed",
+            bytesReceived=existing.stat().st_size,
+            totalBytes=existing.stat().st_size,
+            duplicatePath=str(existing),
+        )
+        return
     if destination.exists() and sha256(destination) == expected:
         print(f"Already verified: {destination}")
-        install_swarm_metadata(destination, metadata, args.version_id)
+        install_swarm_metadata(
+            destination,
+            metadata,
+            args.version_id,
+            asset_type=asset_type,
+            storage=storage,
+            expected_sha=expected,
+            model=model,
+        )
+        write_progress(progress_file, phase="completed", bytesReceived=destination.stat().st_size)
         return
 
     download_url = item.get("downloadUrl") or (
@@ -317,7 +537,16 @@ def main() -> None:
     partial_size = partial.stat().st_size if partial.exists() else 0
     if partial_size and expected_size and partial_size >= expected_size:
         if verify_and_install(partial, destination, expected):
-            install_swarm_metadata(destination, metadata, args.version_id)
+            install_swarm_metadata(
+                destination,
+                metadata,
+                args.version_id,
+                asset_type=asset_type,
+                storage=storage,
+                expected_sha=expected,
+                model=model,
+            )
+            write_progress(progress_file, phase="completed", bytesReceived=destination.stat().st_size)
             return
         partial_size = 0
     remaining = max(0, expected_size - partial_size) if expected_size else 0
@@ -333,25 +562,27 @@ def main() -> None:
     if partial_size:
         print(f"Resuming from {partial_size / 1e9:.2f} GB")
 
-    if not is_trusted_civitai_url(download_url):
-        fail(f"refusing to send the API token to untrusted download URL: {download_url}")
-
-    token = getpass.getpass("Civitai API token (not stored): ")
-    if not token:
-        fail("token cannot be empty")
-    separator = "&" if "?" in download_url else "?"
-    authenticated_url = (
-        f"{download_url}{separator}{urllib.parse.urlencode({'token': token})}"
-    )
+    if args.token_stdin:
+        token = sys.stdin.readline().rstrip("\r\n")
+    else:
+        token = ""
+    authenticated = bool(token)
+    request_url = civitai_download_url(download_url, token)
     token = ""
 
     headers = {"User-Agent": USER_AGENT}
     if partial_size:
         headers["Range"] = f"bytes={partial_size}-"
     request = urllib.request.Request(
-        authenticated_url, headers=headers
+        request_url, headers=headers
     )
     try:
+        write_progress(
+            progress_file,
+            phase="downloading",
+            bytesReceived=partial_size,
+            totalBytes=expected_size or None,
+        )
         with urllib.request.urlopen(request, timeout=60) as response:
             resumed = partial_size > 0 and response.status == 206
             mode = "ab" if resumed else "wb"
@@ -365,6 +596,12 @@ def main() -> None:
                         break
                     output.write(chunk)
                     downloaded += len(chunk)
+                    write_progress(
+                        progress_file,
+                        phase="downloading",
+                        bytesReceived=downloaded,
+                        totalBytes=total or None,
+                    )
                     if total:
                         print(
                             f"\r{downloaded / 1e9:.2f}/{total / 1e9:.2f} GB",
@@ -372,9 +609,29 @@ def main() -> None:
                             flush=True,
                         )
     except urllib.error.HTTPError as error:
+        auth_exit = civitai_auth_exit_code(error.code, authenticated)
+        if auth_exit is not None:
+            if auth_exit == AUTH_REJECTED_EXIT:
+                fail_with_code(
+                    "Civitai rejected the saved API key or this account cannot access the asset",
+                    auth_exit,
+                )
+            fail_with_code(
+                "this Civitai asset requires an API key; save one in Modelroom settings and retry",
+                auth_exit,
+            )
         if error.code == 416:
             if verify_and_install(partial, destination, expected):
-                install_swarm_metadata(destination, metadata, args.version_id)
+                install_swarm_metadata(
+                    destination,
+                    metadata,
+                    args.version_id,
+                    asset_type=asset_type,
+                    storage=storage,
+                    expected_sha=expected,
+                    model=model,
+                )
+                write_progress(progress_file, phase="completed", bytesReceived=destination.stat().st_size)
                 return
             fail(
                 "server rejected the resume range and the partial did not "
@@ -387,13 +644,24 @@ def main() -> None:
         raise
     print()
 
+    write_progress(progress_file, phase="verifying", bytesReceived=partial.stat().st_size)
     actual = sha256(partial)
     if actual != expected:
         partial.unlink(missing_ok=True)
         fail(f"SHA-256 mismatch: expected {expected}, got {actual}")
     os.replace(partial, destination)
     print(f"Verified SHA-256 and installed: {destination}")
-    install_swarm_metadata(destination, metadata, args.version_id)
+    write_progress(progress_file, phase="installing", bytesReceived=destination.stat().st_size)
+    install_swarm_metadata(
+        destination,
+        metadata,
+        args.version_id,
+        asset_type=asset_type,
+        storage=storage,
+        expected_sha=expected,
+        model=model,
+    )
+    write_progress(progress_file, phase="completed", bytesReceived=destination.stat().st_size)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ RUN apt-get update \
 COPY scripts/entrypoint.sh /usr/local/sbin/runpod-swarm-entrypoint
 COPY scripts/swarmctl /usr/local/lib/runpod-swarm/swarmctl
 COPY scripts/civdl /usr/local/bin/civdl
+COPY scripts/swarm-remote /usr/local/bin/swarm-remote
 COPY scripts/download-official-models /usr/local/bin/download-official-models
 COPY config/extra_model_paths.yaml /opt/runpod-swarm/extra_model_paths.yaml
 COPY config/nginx.conf /opt/runpod-swarm/nginx.conf
@@ -42,6 +43,7 @@ RUN chmod 755 \
         /usr/local/sbin/runpod-swarm-entrypoint \
         /usr/local/lib/runpod-swarm/swarmctl \
         /usr/local/bin/civdl \
+        /usr/local/bin/swarm-remote \
         /usr/local/bin/download-official-models \
     && for pair in \
         'swarm-open:open' \

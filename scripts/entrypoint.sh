@@ -17,17 +17,22 @@ mkdir -p \
     /workspace/public/models/vae \
     /workspace/public/lora \
     /workspace/state \
-    /workspace/vault
+    /workspace/vault \
+    /run/runpod-swarm/remote/jobs \
+    /run/runpod-swarm/remote/transfers
 
-chmod 700 /root/.ssh /workspace/state /workspace/vault
+chmod 700 /root/.ssh /workspace/state /workspace/vault /run/runpod-swarm/remote
 ssh-keygen -A -q
 
-if [[ -n "${PUBLIC_KEY:-}" ]]; then
-    touch /root/.ssh/authorized_keys
-    grep -qxF "$PUBLIC_KEY" /root/.ssh/authorized_keys 2>/dev/null \
-        || printf '%s\n' "$PUBLIC_KEY" >> /root/.ssh/authorized_keys
-    chmod 600 /root/.ssh/authorized_keys
-fi
+touch /root/.ssh/authorized_keys
+for provided_keys in "${PUBLIC_KEY:-}" "${SSH_PUBLIC_KEY:-}"; do
+    while IFS= read -r public_key; do
+        [[ -n "$public_key" ]] || continue
+        grep -qxF "$public_key" /root/.ssh/authorized_keys 2>/dev/null \
+            || printf '%s\n' "$public_key" >> /root/.ssh/authorized_keys
+    done <<<"$provided_keys"
+done
+chmod 600 /root/.ssh/authorized_keys
 
 # Key-only SSH regardless of base-image config (command-line options override
 # sshd_config and its includes). RunPod's Web Terminal remains available.

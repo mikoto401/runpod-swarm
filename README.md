@@ -21,7 +21,7 @@ data are copied into the image.
 ## Next image
 
 ```text
-ghcr.io/mikoto401/runpod-swarm:v1.0.6
+ghcr.io/mikoto401/runpod-swarm:v1.0.8
 ```
 
 This tag is created only after the source checks pass. The GHCR package is
@@ -49,7 +49,7 @@ itself private.
   models/
   lora/
   input/
-  output/                           # ComfyUI and SwarmUI results
+  output/                           # temporary results; never backed up
   comfy-user/
   swarm-data/                       # SwarmUI settings and backend configuration
   logs/                             # private application logs
@@ -60,7 +60,7 @@ delete that legacy copy until the new image passes its first real generation.
 
 ## RunPod template
 
-- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.6`
+- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.8`
 - Container disk: 50 GB
 - Persistent volume disk: 0 GB
 - HTTP ports: `7801`
@@ -72,6 +72,10 @@ Attach the network volume when deploying the Pod. It must mount at `/workspace`.
 The lifecycle and download commands verify that `/workspace` is a separate
 mount, but Linux cannot prove from that check alone that it is the intended
 RunPod network volume. Confirm the attached volume in the RunPod deployment UI.
+
+RunPod account SSH keys are accepted through its injected `PUBLIC_KEY` value.
+The image also accepts the per-Pod `SSH_PUBLIC_KEY` override. Only public keys
+belong in these values; never add a private key to the template.
 
 ## First custom Pod
 
@@ -109,9 +113,10 @@ OutputPath:     Output
 ```
 
 Keep `OutputPath` at `Output`. The image replaces `/opt/swarmui/Output` with a
-link to `/root/swarm-private/output`, so generated results are included in the
-encrypted vault. SwarmUI settings persist in the vault, so the wizard and
-backend setup do not repeat on later Pods.
+link to `/root/swarm-private/output`. Generated results remain on temporary Pod
+disk until the local controller transfers and verifies them; `output/` is
+excluded from every Restic snapshot. SwarmUI settings persist in the vault, so
+the wizard and backend setup do not repeat on later Pods.
 
 ## Normal lifecycle
 
@@ -121,17 +126,21 @@ swarm-status
 swarm-close
 ```
 
-`swarm-close` stops the proxy, SwarmUI, and ComfyUI; creates and verifies an
-encrypted snapshot; and removes temporary plaintext. Do not terminate a Pod
-until it prints:
+`swarm-close` is safe only when the output directory is already empty. When
+outputs exist it stops the services and refuses to close. The normal remote
+workflow uses `swarm-remote close prepare`, transfers and verifies every file on
+the PC, then uses `swarm-remote close commit`. Do not terminate a Pod until the
+result contains `safeToTerminate: true` or the legacy command prints:
 
 ```text
 SAFE TO TERMINATE POD
 ```
 
-`swarm-save` makes a best-effort snapshot while applications are running. Use
-`swarm-close` for a consistent final snapshot. Run `swarm-prune` occasionally
-to apply the retention policy and reclaim space from old snapshots.
+`swarm-save` makes a best-effort snapshot while applications are running, but
+always excludes `output/`. The first successful remote close of an older vault
+creates a verified output-free snapshot, forgets the older restore points, and
+prunes their historical output data. Run `swarm-prune` occasionally afterward
+to apply the normal retention policy.
 
 If the disposable UI password is lost while the vault remains open, run:
 
@@ -158,6 +167,7 @@ accepts only `.safetensors` files with successful Civitai pickle and virus scans
 
 ```bash
 civdl public-model MODEL_VERSION_ID
+civdl public-diffusion-model MODEL_VERSION_ID
 civdl public-lora MODEL_VERSION_ID
 civdl private-model MODEL_VERSION_ID
 civdl private-lora MODEL_VERSION_ID
@@ -168,12 +178,25 @@ civdl public-upscaler MODEL_VERSION_ID
 ```
 
 Replace `public-` with `private-` for encrypted storage. Private downloads
-require an open vault. Interrupted downloads are resumable. The Civitai token is
-prompted through the terminal and is not stored. After installing the verified
+require an open vault. Interrupted downloads are resumable. Public assets do not
+require a Civitai API key. Modelroom sends a saved key through SSH stdin when one
+is available; restricted assets report that a key is required when none was
+provided. The key is never stored on the Pod. After installing the verified
 SafeTensor, `civdl` also creates a SwarmUI `.swarm.json` sidecar containing the
 Civitai title, description, creator, trigger words, tags, date, and source URL,
 and downloads one trusted preview image. Existing sidecars and previews are
 preserved so user edits are never overwritten.
+
+## Remote control
+
+`swarm-remote` is the fixed JSON command surface intended for a local Express
+controller over encrypted SSH. It supports status, four concurrent queued
+Civitai downloads, cancellation, installed-asset inventory and targeted
+removal, stack lifecycle, and two-phase verified output transfer. Secrets are
+read from SSH stdin and job/transfer metadata stays on temporary container disk.
+
+The exact Express route contract and transfer sequence are maintained in
+Modelroom's authoritative `docs/modelroom-pod-integration.md`.
 
 ## Security boundary
 
