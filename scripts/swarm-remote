@@ -645,7 +645,14 @@ def run_swarmctl(command: str, password: str | None = None) -> str:
     )
     output = (result.stdout + result.stderr).strip()
     if result.returncode:
-        code = "INVALID_VAULT_PASSWORD" if "wrong password" in output.lower() else "VAULT_SAVE_FAILED"
+        if "wrong password" in output.lower():
+            code = "INVALID_VAULT_PASSWORD"
+        elif command == "llm-start":
+            code = "LLM_START_FAILED"
+        elif command == "llm-stop":
+            code = "LLM_STOP_FAILED"
+        else:
+            code = "VAULT_SAVE_FAILED"
         fail(code, output or f"swarmctl {command} failed", retryable=True)
     return output
 
@@ -780,7 +787,12 @@ def service_running(service: str) -> bool:
         return False
     if not pid_alive(pid):
         return False
-    expected = {"comfy": b"main.py", "swarm": b"SwarmUI", "proxy": b"nginx"}[service]
+    expected = {
+        "comfy": b"main.py",
+        "swarm": b"SwarmUI",
+        "proxy": b"nginx",
+        "llm": b"llama-server",
+    }[service]
     try:
         return expected in pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
@@ -798,11 +810,21 @@ def status() -> dict[str, Any]:
         migration = migration_file.read_text(encoding="utf-8").strip()
     except OSError:
         migration = "complete" if (PRIVATE / ".outputs-excluded-v2").exists() else "pending"
-    services = {name: "running" if service_running(name) else "stopped" for name in ("comfy", "swarm", "proxy")}
+    services = {
+        name: "running" if service_running(name) else "stopped"
+        for name in ("comfy", "swarm", "proxy")
+    }
+    llm = "running" if service_running("llm") else "stopped"
     prepared_close = active_close_session()
     return {
         "vault": {"state": state, "migration": migration},
-        "stack": {"state": "running" if all(value == "running" for value in services.values()) else "stopped", **services},
+        "stack": {
+            "state": "running"
+            if all(value == "running" for value in services.values())
+            else "stopped",
+            **services,
+            "llm": llm,
+        },
         "downloads": {"active": active, "queued": queued, "maximumActive": MAX_DOWNLOADS},
         "outputs": {"files": len(files), "totalBytes": sum(value[0] for value in files.values())},
         "close": {
@@ -844,6 +866,8 @@ def parser() -> argparse.ArgumentParser:
     vault.add_argument("action", choices=("open", "close"))
     swarm = commands.add_parser("swarm")
     swarm.add_argument("action", choices=("start", "stop"))
+    llm = commands.add_parser("llm")
+    llm.add_argument("action", choices=("start", "stop"))
     outputs = commands.add_parser("outputs")
     outputs.add_argument("action", choices=("prepare", "commit"))
     outputs.add_argument("transfer_id", nargs="?")
@@ -886,6 +910,11 @@ def dispatch(args: argparse.Namespace) -> Any:
             fail("OPERATION_CONFLICT", "Vault close must finish before starting services")
         output = run_swarmctl(args.action)
         return {"status": status(), "swarmAccess": parse_proxy_credentials(output)}
+    if args.command == "llm":
+        if args.action == "start" and active_close_session():
+            fail("OPERATION_CONFLICT", "Vault close must finish before starting the LLM")
+        run_swarmctl(f"llm-{args.action}")
+        return {"status": status()}
     if args.command == "outputs":
         if args.action == "prepare":
             return prepare_transfer("manual")

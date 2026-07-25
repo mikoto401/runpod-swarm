@@ -11,6 +11,8 @@ only on the temporary Pod container disk while the vault is open.
 - SwarmUI pinned to commit `3bf165ea69c873227963073dffdb36c095063dc3`
 - .NET SDK/runtime 8.0.423
 - Image-local ComfyUI and CUDA 12.8 Python environment
+- CUDA-enabled llama.cpp `llama-server` and conversion tools pinned to commit
+  `9e3b928fd`
 - SwarmUI core ComfyUI nodes and the official ComfyUI Manager
 - Restic and the lifecycle/download commands
 - An ephemeral Basic Auth proxy in front of SwarmUI
@@ -38,6 +40,7 @@ itself private.
       controlnet/
       diffusion_models/
       embeddings/
+      llm/
       text_encoders/
       upscale_models/
       vae/
@@ -53,6 +56,8 @@ itself private.
   comfy-user/
   swarm-data/                       # SwarmUI settings and backend configuration
   logs/                             # private application logs
+
+/root/runpod-swarm-build/llm/       # retained conversion work on container disk
 ```
 
 The image ignores the legacy `/workspace/runpod-slim/ComfyUI` directory. Do not
@@ -61,7 +66,7 @@ delete that legacy copy until the new image passes its first real generation.
 ## RunPod template
 
 - Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.9`
-- Container disk: 50 GB
+- Container disk: 70 GB
 - Persistent volume disk: 0 GB
 - HTTP ports: `7801`
 - TCP ports: `22`
@@ -187,13 +192,50 @@ Civitai title, description, creator, trigger words, tags, date, and source URL,
 and downloads one trusted preview image. Existing sidecars and previews are
 preserved so user edits are never overwritten.
 
+## Fable Composer LLM
+
+The image contains the pinned converter and CUDA llama.cpp runtime, but not the
+model. On the first custom Pod, self-convert and install the exact pinned
+safetensors source plus its vision projector:
+
+```bash
+install-llm-model
+```
+
+The installer requires at least 65 GiB free on container disk. It downloads
+source revision `76e6ccb37dc8cd448f7ecd0f1429d254b545cc41`, converts the main
+model to `Q4_K_M`, converts the required multimodal projector to BF16, verifies
+both installed copies by SHA-256, and stores them under
+`/workspace/public/models/llm`. Raw source and conversion intermediates remain
+under `/root/runpod-swarm-build/llm` until the real Pod text, vision, reasoning,
+and performance gates have passed. Only then remove them explicitly:
+
+```bash
+install-llm-model --cleanup
+```
+
+llama.cpp never starts as a side effect of `swarm-open` or `swarm-start`.
+Starting it requires an unlocked vault and the fixed installed model pair:
+
+```bash
+swarm-remote llm start
+swarm-remote status
+swarm-remote llm stop
+```
+
+The server remains loaded until explicitly stopped, the whole stack is stopped,
+or the vault closes. It listens only on `127.0.0.1:8080`; do not expose that
+port in the RunPod template. Its application log stays in the decrypted private
+tree and is removed when the vault closes.
+
 ## Remote control
 
 `swarm-remote` is the fixed JSON command surface intended for a local Express
 controller over encrypted SSH. It supports status, four concurrent queued
 Civitai downloads, cancellation, installed-asset inventory and targeted
-removal, stack lifecycle, and two-phase verified output transfer. Secrets are
-read from SSH stdin and job/transfer metadata stays on temporary container disk.
+removal, stack and fixed LLM lifecycle, and two-phase verified output transfer.
+It does not accept an arbitrary model path or shell command. Secrets are read
+from SSH stdin and job/transfer metadata stays on temporary container disk.
 
 The exact Express route contract and transfer sequence are maintained in
 Modelroom's authoritative `docs/modelroom-pod-integration.md`.

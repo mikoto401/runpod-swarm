@@ -5,10 +5,14 @@ WORKSPACE="${SWARM_WORKSPACE:-/workspace}"
 SWARM_APP="${SWARM_APP:-/opt/swarmui}"
 COMFY_APP="${COMFY_APP:-/opt/comfyui-baked}"
 COMFY_PY="${COMFY_PY:-/opt/runpod-swarm/venv-cu128/bin/python}"
+LLM_SERVER="${SWARM_LLM_SERVER:-/usr/local/bin/llama-server}"
 STATE="${SWARM_STATE:-$WORKSPACE/state}"
 RUNTIME="${SWARM_RUNTIME:-/run/runpod-swarm}"
 REPOSITORY="${SWARM_REPOSITORY:-$WORKSPACE/vault}"
 PRIVATE="${SWARM_PRIVATE:-/root/swarm-private}"
+LLM_MODEL_DIR="${SWARM_LLM_MODEL_DIR:-$WORKSPACE/public/models/llm}"
+LLM_MODEL_ID="${SWARM_LLM_MODEL_ID:-fable-composer-v2}"
+LLM_START_TIMEOUT="${SWARM_LLM_START_TIMEOUT:-300}"
 LOG="$STATE/swarmctl.log"
 MODEL_CONFIG=/opt/runpod-swarm/extra_model_paths.yaml
 PROXY_CONFIG=/opt/runpod-swarm/nginx.conf
@@ -79,6 +83,7 @@ migrate_legacy_logs() {
     for path in \
         "$STATE/comfy.log" \
         "$STATE/swarm.log" \
+        "$STATE/llm.log" \
         "$STATE/proxy.log" \
         "$STATE/proxy-error.log"; do
         [[ -f "$path" ]] || continue
@@ -122,6 +127,7 @@ pid_is_ours() {
     case "$service" in
         comfy) expected=main.py ;;
         swarm) expected=SwarmUI ;;
+        llm) expected=llama-server ;;
         proxy) expected=nginx ;;
         *) return 1 ;;
     esac
@@ -253,6 +259,56 @@ start_proxy() {
     unset ui_password
 }
 
+llm_paths() {
+    case "$LLM_MODEL_ID" in
+        fable-composer-v2)
+            LLM_MODEL="$LLM_MODEL_DIR/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-uncensored-heretic-Q4_K_M.gguf"
+            LLM_MMPROJ="$LLM_MODEL_DIR/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-uncensored-heretic-mmproj-BF16.gguf"
+            ;;
+        *)
+            die "Unknown LLM model ID: $LLM_MODEL_ID"
+            ;;
+    esac
+}
+
+start_llm() {
+    [[ -f "$PRIVATE/.vault-version" ]] || die "The vault is locked. Run swarm-open."
+    [[ -x "$LLM_SERVER" ]] || die "The image-provided llama-server is missing."
+    llm_paths
+    [[ -f "$LLM_MODEL" ]] || die "The pinned Fable Composer GGUF is not installed."
+    [[ -f "$LLM_MMPROJ" ]] || die "The pinned Fable Composer vision projector is not installed."
+    if pid_is_ours llm; then
+        log "llama-server is already running with PID $(cat "$RUNTIME/llm.pid")."
+        return
+    fi
+
+    mkdir -p "$PRIVATE/logs"
+    "$LLM_SERVER" \
+        --model "$LLM_MODEL" \
+        --mmproj "$LLM_MMPROJ" \
+        --host 127.0.0.1 \
+        --port 8080 \
+        --ctx-size 8192 \
+        --n-gpu-layers 99 \
+        --parallel 1 \
+        --jinja \
+        --image-max-tokens 280 \
+        >>"$PRIVATE/logs/llm.log" 2>&1 &
+    record_pid llm "$!"
+
+    for _ in $(seq 1 "$LLM_START_TIMEOUT"); do
+        if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+            pid_is_ours llm || die "llama-server exited during startup. Inspect $PRIVATE/logs/llm.log."
+            log "llama-server started privately on 127.0.0.1:8080."
+            return
+        fi
+        pid_is_ours llm || die "llama-server exited during startup. Inspect $PRIVATE/logs/llm.log."
+        sleep 1
+    done
+    stop_service llm
+    die "llama-server did not become ready within $LLM_START_TIMEOUT seconds."
+}
+
 start_services() {
     ensure_private_tree
     migrate_legacy_logs
@@ -263,6 +319,7 @@ start_services() {
 }
 
 stop_services() {
+    stop_service llm
     stop_service proxy
     stop_service swarm
     stop_service comfy
@@ -408,7 +465,7 @@ cmd_close() {
 
 cmd_status() {
     printf 'Vault: %s\n' "$(cat "$STATE/vault.status" 2>/dev/null || printf uninitialized)"
-    for service in comfy swarm proxy; do
+    for service in comfy swarm proxy llm; do
         if pid_is_ours "$service"; then
             printf '%s: running (PID %s)\n' "$service" "$(cat "$RUNTIME/$service.pid")"
         else
@@ -446,6 +503,8 @@ Usage: swarmctl <command>
   status      Show vault and service status
   start       Start services when the vault is already unlocked
   stop        Stop services without locking
+  llm-start   Start the fixed local llama.cpp model when the vault is unlocked
+  llm-stop    Stop llama.cpp without stopping the image stack
   prune       Apply the encrypted snapshot retention policy
 EOF
 }
@@ -462,6 +521,8 @@ case "${1:-}" in
         start_services
         ;;
     stop) cmd_stop ;;
+    llm-start) start_llm ;;
+    llm-stop) stop_service llm ;;
     prune) cmd_prune ;;
     *) usage; exit 2 ;;
 esac

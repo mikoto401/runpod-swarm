@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import time
 import unittest
@@ -238,6 +239,40 @@ class SwarmRemoteTests(unittest.TestCase):
             self.remote.commit_transfer(session["id"], "0" * 64)
         self.assertEqual(raised.exception.code, "OUTPUT_TRANSFER_FAILED")
         self.assertTrue((self.remote.OUTPUT / "image.png").exists())
+
+    def test_status_reports_llm_without_changing_core_stack_state(self):
+        self.remote.service_running = lambda service: service != "llm"
+        current = self.remote.status()
+        self.assertEqual(current["stack"]["state"], "running")
+        self.assertEqual(current["stack"]["llm"], "stopped")
+
+    def test_llm_dispatch_uses_only_fixed_start_and_stop_commands(self):
+        calls = []
+        self.remote.run_swarmctl = lambda command, password=None: calls.append(command) or "ok"
+        self.remote.status = lambda: {"stack": {"llm": "running"}}
+        start = self.remote.dispatch(self.remote.parser().parse_args(["llm", "start"]))
+        stop = self.remote.dispatch(self.remote.parser().parse_args(["llm", "stop"]))
+        self.assertEqual(calls, ["llm-start", "llm-stop"])
+        self.assertEqual(start["status"]["stack"]["llm"], "running")
+        self.assertEqual(stop["status"]["stack"]["llm"], "running")
+
+    def test_llm_start_is_blocked_during_close(self):
+        self.remote.active_close_session = lambda: {"state": "prepared"}
+        with self.assertRaises(self.remote.RemoteError) as raised:
+            self.remote.dispatch(self.remote.parser().parse_args(["llm", "start"]))
+        self.assertEqual(raised.exception.code, "OPERATION_CONFLICT")
+
+    def test_llm_start_failure_has_a_specific_error_code(self):
+        failed = subprocess.CompletedProcess(
+            args=["swarmctl", "llm-start"],
+            returncode=1,
+            stdout="",
+            stderr="model missing",
+        )
+        with patch.object(self.remote.subprocess, "run", return_value=failed):
+            with self.assertRaises(self.remote.RemoteError) as raised:
+                self.remote.run_swarmctl("llm-start")
+        self.assertEqual(raised.exception.code, "LLM_START_FAILED")
 
 
 if __name__ == "__main__":

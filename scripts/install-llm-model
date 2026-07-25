@@ -1,0 +1,308 @@
+#!/opt/runpod-swarm/venv-llm-convert/bin/python
+"""Install the pinned Fable Composer model after local GGUF conversion."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+
+SOURCE_REPOSITORY = (
+    "llmfan46/"
+    "gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-uncensored-heretic"
+)
+SOURCE_REVISION = "76e6ccb37dc8cd448f7ecd0f1429d254b545cc41"
+LLAMA_CPP_COMMIT = "9e3b928fd"
+MODEL_FILENAME = (
+    "gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-"
+    "uncensored-heretic-Q4_K_M.gguf"
+)
+MMPROJ_FILENAME = (
+    "gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-"
+    "uncensored-heretic-mmproj-BF16.gguf"
+)
+MINIMUM_FREE_BYTES = 65 * 1024**3
+
+WORKSPACE = pathlib.Path(os.environ.get("SWARM_LLM_WORKSPACE", "/workspace"))
+BUILD_ROOT = pathlib.Path(
+    os.environ.get("SWARM_LLM_BUILD_ROOT", "/root/runpod-swarm-build/llm")
+)
+MODEL_DIRECTORY = pathlib.Path(
+    os.environ.get(
+        "SWARM_LLM_MODEL_DIRECTORY",
+        str(WORKSPACE / "public" / "models" / "llm"),
+    )
+)
+CONVERTER = pathlib.Path(
+    os.environ.get(
+        "SWARM_LLM_CONVERTER",
+        "/opt/llama.cpp/convert_hf_to_gguf.py",
+    )
+)
+QUANTIZER = pathlib.Path(
+    os.environ.get("SWARM_LLM_QUANTIZER", "/usr/local/bin/llama-quantize")
+)
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run(command: list[str]) -> None:
+    print("+", " ".join(command), flush=True)
+    subprocess.run(command, check=True)
+
+
+def require_workspace() -> None:
+    override = os.environ.get("SWARM_LLM_SKIP_MOUNTPOINT_CHECK") == "1"
+    if not override and subprocess.run(
+        ["mountpoint", "-q", str(WORKSPACE)],
+        check=False,
+    ).returncode:
+        raise RuntimeError(
+            f"{WORKSPACE} is not a separate mount; attach the RunPod network "
+            "volume before installing the LLM"
+        )
+
+
+def require_free_space() -> None:
+    BUILD_ROOT.parent.mkdir(parents=True, exist_ok=True)
+    required = int(
+        os.environ.get("SWARM_LLM_MINIMUM_FREE_BYTES", str(MINIMUM_FREE_BYTES))
+    )
+    free = shutil.disk_usage(BUILD_ROOT.parent).free
+    if free < required:
+        raise RuntimeError(
+            f"LLM conversion needs at least {required / 1024**3:.0f} GiB free "
+            f"on container disk; only {free / 1024**3:.1f} GiB is available"
+        )
+
+
+def source_snapshot() -> pathlib.Path:
+    local_source = os.environ.get("SWARM_LLM_SOURCE_DIRECTORY")
+    if local_source:
+        return pathlib.Path(local_source)
+
+    from huggingface_hub import snapshot_download
+
+    return pathlib.Path(
+        snapshot_download(
+            repo_id=SOURCE_REPOSITORY,
+            revision=SOURCE_REVISION,
+            cache_dir=BUILD_ROOT / "huggingface",
+            allow_patterns=[
+                "*.json",
+                "*.jinja",
+                "*.safetensors",
+            ],
+        )
+    )
+
+
+def validate_gguf(path: pathlib.Path, minimum_bytes: int) -> None:
+    if path.stat().st_size < minimum_bytes:
+        raise RuntimeError(f"Converted artifact is unexpectedly small: {path}")
+    with path.open("rb") as handle:
+        if handle.read(4) != b"GGUF":
+            raise RuntimeError(f"Converted artifact is not GGUF: {path}")
+
+
+def convert_source(
+    source: pathlib.Path,
+    target: pathlib.Path,
+    minimum_bytes: int,
+    *,
+    mmproj: bool = False,
+) -> None:
+    partial = target.with_name(f".{target.name}.part")
+    partial.unlink(missing_ok=True)
+    command = [
+        sys.executable,
+        str(CONVERTER),
+        str(source),
+    ]
+    if mmproj:
+        command.append("--mmproj")
+    command.extend(
+        [
+            "--outfile",
+            str(partial),
+            "--outtype",
+            "bf16",
+        ]
+    )
+    try:
+        run(command)
+        validate_gguf(partial, minimum_bytes)
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def quantize(source: pathlib.Path, target: pathlib.Path) -> None:
+    partial = target.with_name(f".{target.name}.part")
+    partial.unlink(missing_ok=True)
+    try:
+        run(
+            [
+                str(QUANTIZER),
+                str(source),
+                str(partial),
+                "Q4_K_M",
+            ]
+        )
+        validate_gguf(partial, 1024**3)
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def copy_verified(source: pathlib.Path, target: pathlib.Path, digest: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f".{target.name}.{os.getpid()}.part")
+    try:
+        with source.open("rb") as reader, partial.open("wb") as writer:
+            shutil.copyfileobj(reader, writer, length=8 * 1024 * 1024)
+            writer.flush()
+            os.fsync(writer.fileno())
+        if sha256_file(partial) != digest:
+            raise RuntimeError(f"Copied artifact failed SHA-256 verification: {target}")
+        os.chmod(partial, 0o644)
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def manifest_for(model: pathlib.Path, mmproj: pathlib.Path) -> dict[str, Any]:
+    return {
+        "sourceRepository": SOURCE_REPOSITORY,
+        "sourceRevision": SOURCE_REVISION,
+        "llamaCppCommit": LLAMA_CPP_COMMIT,
+        "quantization": "Q4_K_M",
+        "model": {
+            "filename": MODEL_FILENAME,
+            "sizeBytes": model.stat().st_size,
+            "sha256": sha256_file(model),
+        },
+        "mmproj": {
+            "filename": MMPROJ_FILENAME,
+            "sizeBytes": mmproj.stat().st_size,
+            "sha256": sha256_file(mmproj),
+        },
+    }
+
+
+def installed_manifest() -> dict[str, Any] | None:
+    path = MODEL_DIRECTORY / "fable-composer-v2.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    model = MODEL_DIRECTORY / MODEL_FILENAME
+    mmproj = MODEL_DIRECTORY / MMPROJ_FILENAME
+    if not model.is_file() or not mmproj.is_file():
+        return None
+    if value.get("sourceRevision") != SOURCE_REVISION:
+        return None
+    if value.get("model", {}).get("sha256") != sha256_file(model):
+        return None
+    if value.get("mmproj", {}).get("sha256") != sha256_file(mmproj):
+        return None
+    return value
+
+
+def install() -> None:
+    require_workspace()
+    if installed_manifest():
+        print("The pinned Fable Composer model is already installed and verified.")
+        return
+    require_free_space()
+    BUILD_ROOT.mkdir(parents=True, exist_ok=True)
+
+    source = source_snapshot()
+    bf16 = BUILD_ROOT / "fable-composer-v2-BF16.gguf"
+    mmproj = BUILD_ROOT / MMPROJ_FILENAME
+    quantized = BUILD_ROOT / MODEL_FILENAME
+
+    if not bf16.exists():
+        convert_source(source, bf16, 1024**3)
+    validate_gguf(bf16, 1024**3)
+
+    if not mmproj.exists():
+        convert_source(source, mmproj, 1024**2, mmproj=True)
+    validate_gguf(mmproj, 1024**2)
+
+    if not quantized.exists():
+        quantize(bf16, quantized)
+    validate_gguf(quantized, 1024**3)
+
+    manifest = manifest_for(quantized, mmproj)
+    copy_verified(
+        quantized,
+        MODEL_DIRECTORY / MODEL_FILENAME,
+        manifest["model"]["sha256"],
+    )
+    copy_verified(
+        mmproj,
+        MODEL_DIRECTORY / MMPROJ_FILENAME,
+        manifest["mmproj"]["sha256"],
+    )
+    manifest_path = MODEL_DIRECTORY / "fable-composer-v2.json"
+    manifest_partial = manifest_path.with_name(
+        f".{manifest_path.name}.{os.getpid()}.part"
+    )
+    manifest_partial.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(manifest_partial, 0o644)
+    os.replace(manifest_partial, manifest_path)
+    print(
+        "Installed the self-converted Fable Composer model and vision projector. "
+        f"Conversion sources remain at {BUILD_ROOT} until Pod vision verification."
+    )
+
+
+def cleanup() -> None:
+    require_workspace()
+    if not installed_manifest():
+        raise RuntimeError(
+            "Refusing to remove conversion sources before the installed pair "
+            "passes manifest verification"
+        )
+    shutil.rmtree(BUILD_ROOT, ignore_errors=False)
+    print("Removed retained LLM conversion sources and intermediates.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Install the pinned Fable Composer GGUF and mmproj"
+    )
+    parser.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="remove retained conversion files after the Pod vision gate passes",
+    )
+    args = parser.parse_args()
+    try:
+        cleanup() if args.cleanup else install()
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
+
+
+if __name__ == "__main__":
+    main()
