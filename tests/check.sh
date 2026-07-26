@@ -19,6 +19,10 @@ grep -q '^ARG LLAMA_CUDA_ARCHITECTURES=86;89$' Dockerfile
 grep -q -- '-DGGML_CUDA=ON' Dockerfile
 grep -q -- '-DLLAMA_OPENSSL=OFF' Dockerfile
 grep -q '/opt/runpod-swarm/venv-llm-convert' Dockerfile
+grep -q '/usr/local/lib/python3\.12/dist-packages/nvidia/cublas/lib' Dockerfile
+grep -q '/usr/local/lib/python3\.12/dist-packages/nvidia/nccl/lib' Dockerfile
+grep -q "ldconfig -p | grep -q 'libcublas\\\\.so\\\\.12'" Dockerfile
+grep -q "ldconfig -p | grep -q 'libnccl\\\\.so\\\\.2'" Dockerfile
 grep -q 'COMFY_APP="${COMFY_APP:-/opt/comfyui-baked}"' scripts/swarmctl
 grep -q 'mountpoint -q /workspace' scripts/download-official-models
 grep -q '\$BASE/text_encoders/qwen_3_600m\.safetensors' scripts/download-official-models
@@ -49,6 +53,7 @@ grep -q '>>"\$PRIVATE/logs/llm\.log"' scripts/swarmctl
 grep -q 'ln -s "$PRIVATE/output" "$output_path"' scripts/swarmctl
 grep -q '76e6ccb37dc8cd448f7ecd0f1429d254b545cc41' scripts/install-llm-model
 grep -q 'MINIMUM_FREE_BYTES = 65 \* 1024\*\*3' scripts/install-llm-model
+grep -q 'RESUME_MINIMUM_FREE_BYTES = 12 \* 1024\*\*3' scripts/install-llm-model
 grep -q '/root/runpod-swarm-build/llm' scripts/install-llm-model
 grep -q '"public" / "models" / "llm"' scripts/install-llm-model
 grep -q '"--mmproj"' scripts/install-llm-model

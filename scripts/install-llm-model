@@ -29,6 +29,7 @@ MMPROJ_FILENAME = (
     "uncensored-heretic-mmproj-BF16.gguf"
 )
 MINIMUM_FREE_BYTES = 65 * 1024**3
+RESUME_MINIMUM_FREE_BYTES = 12 * 1024**3
 
 WORKSPACE = pathlib.Path(os.environ.get("SWARM_LLM_WORKSPACE", "/workspace"))
 BUILD_ROOT = pathlib.Path(
@@ -76,10 +77,10 @@ def require_workspace() -> None:
         )
 
 
-def require_free_space() -> None:
+def require_free_space(required_bytes: int = MINIMUM_FREE_BYTES) -> None:
     BUILD_ROOT.parent.mkdir(parents=True, exist_ok=True)
     required = int(
-        os.environ.get("SWARM_LLM_MINIMUM_FREE_BYTES", str(MINIMUM_FREE_BYTES))
+        os.environ.get("SWARM_LLM_MINIMUM_FREE_BYTES", str(required_bytes))
     )
     free = shutil.disk_usage(BUILD_ROOT.parent).free
     if free < required:
@@ -229,19 +230,27 @@ def install() -> None:
     if installed_manifest():
         print("The pinned Fable Composer model is already installed and verified.")
         return
-    require_free_space()
     BUILD_ROOT.mkdir(parents=True, exist_ok=True)
 
-    source = source_snapshot()
     bf16 = BUILD_ROOT / "fable-composer-v2-BF16.gguf"
     mmproj = BUILD_ROOT / MMPROJ_FILENAME
     quantized = BUILD_ROOT / MODEL_FILENAME
+    conversions_complete = bf16.is_file() and mmproj.is_file()
+    require_free_space(
+        RESUME_MINIMUM_FREE_BYTES
+        if conversions_complete
+        else MINIMUM_FREE_BYTES
+    )
+
+    source = None if conversions_complete else source_snapshot()
 
     if not bf16.exists():
+        assert source is not None
         convert_source(source, bf16, 1024**3)
     validate_gguf(bf16, 1024**3)
 
     if not mmproj.exists():
+        assert source is not None
         convert_source(source, mmproj, 1024**2, mmproj=True)
     validate_gguf(mmproj, 1024**2)
 

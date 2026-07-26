@@ -76,6 +76,41 @@ class InstallLlmModelTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "at least 65 GiB"):
                 self.installer.require_free_space()
 
+    def test_completed_conversions_can_resume_with_12_gib_free(self):
+        self.installer.BUILD_ROOT.mkdir(parents=True)
+        bf16 = self.installer.BUILD_ROOT / "fable-composer-v2-BF16.gguf"
+        mmproj = self.installer.BUILD_ROOT / self.installer.MMPROJ_FILENAME
+        bf16.write_bytes(b"GGUF")
+        mmproj.write_bytes(b"GGUF")
+
+        with (
+            patch.object(
+                self.installer,
+                "installed_manifest",
+                return_value=None,
+            ),
+            patch.object(
+                self.installer.shutil,
+                "disk_usage",
+                return_value=types.SimpleNamespace(free=12 * 1024**3),
+            ),
+            patch.object(
+                self.installer,
+                "source_snapshot",
+                side_effect=AssertionError("resume must not fetch source"),
+            ),
+            patch.object(
+                self.installer,
+                "validate_gguf",
+                side_effect=RuntimeError("stop after resume preflight"),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "stop after resume preflight",
+            ):
+                self.installer.install()
+
     def test_verified_copy_is_atomic_and_preserves_digest(self):
         source = self.root / "source.gguf"
         target = self.root / "models" / "target.gguf"

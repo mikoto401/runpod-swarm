@@ -74,7 +74,14 @@ RUN apt-get update \
     && /opt/runpod-swarm/venv-llm-convert/bin/pip install --no-cache-dir \
         -r /opt/llama.cpp/requirements.txt \
     && /opt/runpod-swarm/venv-llm-convert/bin/pip install --no-cache-dir \
-        --upgrade 'transformers>=5,<6'
+        --upgrade 'transformers>=5,<6' \
+    && printf '%s\n' \
+        '/usr/local/lib/python3.12/dist-packages/nvidia/cublas/lib' \
+        '/usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib' \
+        > /etc/ld.so.conf.d/runpod-python-nvidia.conf \
+    && ldconfig \
+    && ldconfig -p | grep -q 'libcublas\.so\.12' \
+    && ldconfig -p | grep -q 'libnccl\.so\.2'
 
 COPY scripts/entrypoint.sh /usr/local/sbin/runpod-swarm-entrypoint
 COPY scripts/swarmctl /usr/local/lib/runpod-swarm/swarmctl

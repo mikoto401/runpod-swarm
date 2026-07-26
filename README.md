@@ -23,7 +23,7 @@ data are copied into the image.
 ## Next image
 
 ```text
-ghcr.io/mikoto401/runpod-swarm:v1.0.10
+ghcr.io/mikoto401/runpod-swarm:v1.0.11
 ```
 
 This tag is created only after the source checks pass. The GHCR package is
@@ -65,7 +65,7 @@ delete that legacy copy until the new image passes its first real generation.
 
 ## RunPod template
 
-- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.10`
+- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.11`
 - Container disk: 70 GB
 - Persistent volume disk: 0 GB
 - HTTP ports: `7801`
@@ -202,10 +202,12 @@ safetensors source plus its vision projector:
 install-llm-model
 ```
 
-The installer requires at least 65 GiB free on container disk. It downloads
-source revision `76e6ccb37dc8cd448f7ecd0f1429d254b545cc41`, converts the main
-model to `Q4_K_M`, converts the required multimodal projector to BF16, verifies
-both installed copies by SHA-256, and stores them under
+The installer requires at least 65 GiB free on container disk for a fresh
+conversion. A retry after both BF16 conversions completed uses a 12 GiB
+recovery floor and reuses those verified-stage artifacts. It downloads source
+revision `76e6ccb37dc8cd448f7ecd0f1429d254b545cc41`, converts the main model to
+`Q4_K_M`, converts the required multimodal projector to BF16, verifies both
+installed copies by SHA-256, and stores them under
 `/workspace/public/models/llm`. Raw source and conversion intermediates remain
 under `/root/runpod-swarm-build/llm` until the real Pod text, vision, reasoning,
 and performance gates have passed. Only then remove them explicitly:
@@ -227,6 +229,13 @@ The server remains loaded until explicitly stopped, the whole stack is stopped,
 or the vault closes. It listens only on `127.0.0.1:8080`; do not expose that
 port in the RunPod template. Its application log stays in the decrypted private
 tree and is removed when the vault closes.
+
+The Q4_K_M model and BF16 vision projector were validated on an NVIDIA L4.
+The LLM used 8,530 MiB by itself and 15,262 MiB with the WAI Illustrious v17
+checkpoint still resident, leaving more than 4 GiB available on a 20 GiB GPU.
+Text and image turns both generated about 30 tokens/second. Stopping the LLM
+returned GPU use to the exact 194 MiB pre-load baseline, and a subsequent
+1024x1024, 20-step Illustrious generation completed successfully.
 
 ## Remote control
 
