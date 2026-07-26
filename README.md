@@ -23,7 +23,7 @@ data are copied into the image.
 ## Next image
 
 ```text
-ghcr.io/mikoto401/runpod-swarm:v1.0.9
+ghcr.io/mikoto401/runpod-swarm:v1.0.10
 ```
 
 This tag is created only after the source checks pass. The GHCR package is
@@ -65,7 +65,7 @@ delete that legacy copy until the new image passes its first real generation.
 
 ## RunPod template
 
-- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.9`
+- Container image: `ghcr.io/mikoto401/runpod-swarm:v1.0.10`
 - Container disk: 70 GB
 - Persistent volume disk: 0 GB
 - HTTP ports: `7801`
